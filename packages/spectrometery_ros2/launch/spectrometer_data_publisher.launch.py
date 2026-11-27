@@ -23,6 +23,13 @@ def generate_launch_description():
             default_value='0.1',
             description='Timer period between acquisitions (seconds)'),
         DeclareLaunchArgument(
+            'auto_integration',
+            default_value='false',
+            description=(
+                'If true, the publisher sets the integration time itself after every reading '
+                '(integration_time_micros is then the first value and the upper limit) and '
+                'takes its exposure policy from spectrometer/policy.')),
+        DeclareLaunchArgument(
             'plot_image',
             default_value='true',
             description=(
@@ -51,6 +58,10 @@ def generate_launch_description():
                     LaunchConfiguration('integration_time_micros'), value_type=int),
                 'publish_period_sec': ParameterValue(
                     LaunchConfiguration('publish_period_sec'), value_type=float),
+                'auto_integration': ParameterValue(
+                    LaunchConfiguration('auto_integration'), value_type=bool),
+                'max_integration_micros': ParameterValue(
+                    LaunchConfiguration('integration_time_micros'), value_type=int),
             }],
         ),
         Node(

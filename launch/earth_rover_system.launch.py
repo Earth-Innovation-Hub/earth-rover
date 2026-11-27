@@ -352,6 +352,7 @@ def launch_setup(context, *args, **kwargs):
                     'plot_image': LaunchConfiguration('spectrometer_plot_image'),
                     'integration_time_micros': LaunchConfiguration('spectrometer_integration_time_micros'),
                     'publish_period_sec': LaunchConfiguration('spectrometer_publish_period_sec'),
+                    'auto_integration': LaunchConfiguration('spectrometer_auto_integration'),
                 }),
             ],
         ))
@@ -397,7 +398,7 @@ def generate_launch_description():
             'fcu_url',
             default_value='/dev/serial/by-id/usb-FTDI_TTL232R-3V3_FTD16B5P-if00-port0:921600',
         ),
-        DeclareLaunchArgument('gcs_url', default_value='udp://@192.168.0.6:14550'),
+        DeclareLaunchArgument('gcs_url', default_value='udp://192.168.0.7:14550@'),
         DeclareLaunchArgument('mavros_namespace', default_value='/mavros'),
 
         DeclareLaunchArgument('enable_radio_vio', default_value='true'),
@@ -484,6 +485,9 @@ def generate_launch_description():
         DeclareLaunchArgument('spectrometer_plot_image', default_value='true'),
         DeclareLaunchArgument('spectrometer_integration_time_micros', default_value='500000'),
         DeclareLaunchArgument('spectrometer_publish_period_sec', default_value='0.1'),
+        # The spectrometer sets its own exposure (500 ms fixed clipped in daylight); the
+        # integration time above is then its first value and upper limit.
+        DeclareLaunchArgument('spectrometer_auto_integration', default_value='true'),
 
         DeclareLaunchArgument('rqt_gui', default_value='true',
                               description='Launch rqt on the host display with the earth_rover perspective.'),

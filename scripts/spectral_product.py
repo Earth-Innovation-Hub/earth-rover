@@ -16,8 +16,11 @@ What the numbers are, and are not:
 - The baseline is the median of 200-280 nm. No sunlight reaches the ground below about
   290 nm, so that band holds only the electronic offset and stray light.
 - A band that has a clipped pixel yields no ratio: a clipped band has no shape left.
-- The spectrometer has no fore-optic. It averages over a cone (fov_deg), so the reading
-  belongs to a patch whose width grows with range, not to a point.
+- The spectrometer has no fore-optic and no fibre: light enters the bare f/4 port, a
+  cone about 14 degrees wide (fov_deg). The reading belongs to a patch whose width grows
+  with range (about a quarter of the range), not to a point.
+- With the driver's auto exposure a reading is the mean of several short scans;
+  integration_ms is the time of one scan and acquisition says how it was chosen.
 """
 
 import math
@@ -28,6 +31,8 @@ CLIP_COUNTS = 64500.0          # the ADC tops out at 65535; the response bends j
 GRID_START_NM = 300.0
 GRID_STEP_NM = 1.0
 MIN_BAND_COUNTS = 150.0        # a band dimmer than this above the baseline is noise
+BARE_PORT_FOV_DEG = 14.0       # full acceptance cone of the Flame's f/4 port with nothing attached
+ACQUISITION_NUMBERS = ('scans', 'target', 'window_ms', 'band_peak')
 LASER_MIN_M = 0.05
 LASER_NO_RETURN_M = 129.9      # the ranger reports 130.0 when nothing comes back
 
@@ -96,9 +101,29 @@ def laser_summary(samples):
     return out
 
 
-def build(wl, counts, integration_us, laser_samples=(), fov_deg=25.0, boresight=(0.5, 0.5),
-          camera_hfov_deg=0.0):
-    """The product dict for one spectrum, or None if the spectrum is unusable."""
+def acquisition_summary(status):
+    """The driver's acquisition status (its JSON on spectrometer/acquisition) reduced to the
+    fields the product carries, or None."""
+    if not isinstance(status, dict):
+        return None
+    out = {'auto': bool(status.get('auto'))}
+    for key in ACQUISITION_NUMBERS:
+        v = status.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            out[key] = v
+    band = status.get('band')
+    if isinstance(band, (list, tuple)) and len(band) == 2:
+        out['band'] = [float(band[0]), float(band[1])]
+    for key, limit in (('source', 40), ('reason', 200)):
+        if isinstance(status.get(key), str) and status[key]:
+            out[key] = status[key][:limit]
+    return out
+
+
+def build(wl, counts, integration_us, laser_samples=(), fov_deg=BARE_PORT_FOV_DEG, boresight=(0.5, 0.5),
+          camera_hfov_deg=0.0, acquisition=None):
+    """The product dict for one spectrum, or None if the spectrum is unusable.
+    acquisition is the driver's status for this reading, if it publishes one."""
     wl = np.asarray(wl, dtype=float)
     counts = np.asarray(counts, dtype=float)
     if wl.size < 64 or wl.size != counts.size or not np.isfinite(counts).all():
@@ -139,6 +164,7 @@ def build(wl, counts, integration_us, laser_samples=(), fov_deg=25.0, boresight=
         indices['o2a'] = round(b['o2a'] / (0.5 * (b['o2a_left'] + b['o2a_right'])), 3)
 
     visible = (wl >= 400.0) & (wl <= 700.0)
+    lit = wl >= GRID_START_NM      # the peak is looked for where there is light: pixel 1 (178 nm) is stuck high
     product = {
         'wl0': float(start),
         'dwl': GRID_STEP_NM,
@@ -148,9 +174,12 @@ def build(wl, counts, integration_us, laser_samples=(), fov_deg=25.0, boresight=
         'integration_ms': round(float(integration_us) / 1000.0, 2),
         'clipped': _spans(edges[:-1], grid_clipped, GRID_STEP_NM),
         'clipped_pct': round(100.0 * float(clipped[visible].mean()), 1) if visible.any() else 0.0,
-        'peak_frac': round(float(np.clip(d.max() / full_scale, 0.0, 1.0)), 3),
+        'peak_frac': round(float(np.clip(d[lit].max() / full_scale, 0.0, 1.0)), 3),
         'indices': indices,
     }
+    acquisition = acquisition_summary(acquisition)
+    if acquisition:
+        product['acquisition'] = acquisition
     laser = laser_summary(laser_samples)
     footprint = {'u': round(float(boresight[0]), 3), 'v': round(float(boresight[1]), 3), 'fov_deg': float(fov_deg)}
     if camera_hfov_deg and camera_hfov_deg > 0:
@@ -171,8 +200,12 @@ def notes(p):
     ind = p.get('indices', {})
     if p['clipped_pct'] >= 1.0:
         spans = ', '.join('%d-%d nm' % (lo, hi) for lo, hi in p['clipped'][:3])
-        out.append('Clipped at %s (%.0f%% of the visible range): %g ms integration is too long for this scene, '
-                   'and ratios from clipped bands are left out.' % (spans, p['clipped_pct'], p['integration_ms']))
+        if (p.get('acquisition') or {}).get('auto'):
+            why = 'the scene got brighter during the reading than the auto exposure (%g ms) allowed for' % p['integration_ms']
+        else:
+            why = '%g ms integration is too long for this scene' % p['integration_ms']
+        out.append('Clipped at %s (%.0f%% of the visible range): %s, and ratios from clipped bands are left out.' % (
+            spans, p['clipped_pct'], why))
     elif p['peak_frac'] < 0.1:
         out.append('Dim: the peak is %.0f%% of full scale, so the ratios are noisy.' % (100 * p['peak_frac']))
     v = ind.get('nir_red')
@@ -205,7 +238,7 @@ def notes(p):
             text += ' (it moved between %.1f and %.1f m during the reading, so the patch mixes near and far surfaces)' % (
                 laser['min_m'], laser['max_m'])
         if 'diameter_m' in fp:
-            text += '; with no fore-optic the spectrometer averaged a patch about %.1f m across there' % fp['diameter_m']
+            text += '; through the bare f/4 port it averaged a patch about %.1f m across there' % fp['diameter_m']
         out.append(text + '.')
     elif laser:
         out.append('The laser got no return: the target is beyond its range or is open sky.')

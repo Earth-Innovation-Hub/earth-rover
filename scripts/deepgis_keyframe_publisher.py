@@ -17,6 +17,20 @@ With spectrometer_topic set, each keyframe is followed by a spectral product
 frame was taken, reduced by spectral_product.py, with the laser range to the target. The
 frame is held for up to SPECTRUM_WAIT_SEC for that reading; if none comes it goes alone.
 
+DeepGIS may answer a spectral product with acquisition advice: what the spectrometer's
+exposure control should aim for, given the sun, the rover's heading and the frame it just
+received. That advice is passed on as JSON on policy_topic; the spectrometer driver clamps
+it, uses it, and drops it when it is not renewed. Nothing else comes back from DeepGIS.
+
+Each keyframe also carries fcu_pose: the Pixhawk EKF's ODOMETRY sample nearest the frame,
+decoded from MAVROS's raw MAVLink stream (mavlink_topic) because MAVROS's own odometry
+topic turns PX4's NaN off-diagonals into an all-NaN covariance. It is PX4's frame: local
+NED position and velocity, body FRD quaternion [w, x, y, z] and rates, and the two
+21-element upper-triangle covariances as sent (null where PX4 sent NaN), with the latest
+ESTIMATOR_STATUS accuracies, the GPS fix's position variance and the camera mount parameters
+(pitch, field of view, height above ground). It is the body pose, not the camera's: the
+camera is mounted parallel to the controller, but the alignment is not calibrated.
+
 Same bearer key as the pose publisher (key_file, mode 600).
 """
 
@@ -24,6 +38,7 @@ import json
 import math
 import os
 import queue
+import struct
 import threading
 import time
 from collections import deque
@@ -33,21 +48,36 @@ import numpy as np
 import requests
 import rclpy
 from geometry_msgs.msg import TwistStamped
+from mavros_msgs.msg import Mavlink
+from mavros_msgs.srv import MessageInterval
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, NavSatFix
-from std_msgs.msg import Float64, Float64MultiArray
+from std_msgs.msg import Float64, Float64MultiArray, String
 
 import spectral_product
 
 FRESH_SEC = 5.0
 SPECTRUM_FRESH_SEC = 2.0   # the spectrometer counts as running if it reported this recently
 SPECTRUM_WAIT_SEC = 1.5    # how long a frame waits for the reading that spans it
+STATUS_FRESH_SEC = 1.0     # the driver's status belongs to a spectrum that follows it this closely
 LASER_KEEP = 64            # laser samples kept (10 Hz: about 6 s)
 HEADING_FRESH_SEC = 3.0
 COURSE_MIN_SPEED = 0.5
 GRAB_TIMEOUT_SEC = 3.0
 EARTH_R = 6371000.0
+
+ODOMETRY_ID = 331
+ESTIMATOR_STATUS_ID = 230
+ODOMETRY = struct.Struct('<Q13f21f21fBBBBb')
+ESTIMATOR_STATUS = struct.Struct('<Q8fH')
+FCU_KEEP = 64              # ODOMETRY samples kept (20 Hz: about 3 s)
+FCU_MATCH_SEC = 0.25       # an EKF sample further than this from the frame is not attached
+ESTIMATOR_FRESH_SEC = 2.0
+FCU_SILENT_SEC = 5.0       # no ODOMETRY this long: ask PX4 for the streams again
+FCU_ASK_EVERY_SEC = 30.0
+FCU_STREAMS = ((ODOMETRY_ID, 20.0), (ESTIMATOR_STATUS_ID, 5.0))
+META_MAX = 3800            # DeepGIS refuses an X-Frame-Meta over 4096 bytes
 
 BAYER = {
     'bayer_rggb8': cv2.COLOR_BayerBG2BGR,
@@ -88,6 +118,24 @@ def distance_m(a, b):
     return EARTH_R * math.hypot(dlat, dlon)
 
 
+def mavlink_fields(msg, layout):
+    """Unpack a mavros_msgs/Mavlink payload; MAVLink 2 drops trailing zero bytes."""
+    raw = b''.join(struct.pack('<Q', w) for w in msg.payload64)[:msg.len]
+    return layout.unpack(raw.ljust(layout.size, b'\0')[:layout.size])
+
+
+def sig(v, digits):
+    return float(f'{v:.{digits}g}') if math.isfinite(v) else None
+
+
+def euler_deg(w, x, y, z):
+    """Roll, pitch, yaw in degrees for PX4's NED-to-FRD quaternion (yaw clockwise from north)."""
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return [round(math.degrees(a), 3) for a in (roll, pitch, yaw)]
+
+
 class DeepGISKeyframePublisher(Node):
     def __init__(self):
         super().__init__('deepgis_keyframe_publisher')
@@ -106,18 +154,28 @@ class DeepGISKeyframePublisher(Node):
         self.declare_parameter('min_interval_sec', 5.0)
         self.declare_parameter('max_kbps', 64.0)
         # Camera mount relative to the rover: pitch (negative = down) and horizontal field
-        # of view; hfov 0 = unknown (not sent).
+        # of view; hfov 0 = unknown (not sent). 61 = santacruz's 6 mm Edmund #33-301 on the
+        # 7.07 mm wide Grasshopper3 sensor, nominal until a calibration replaces it.
         self.declare_parameter('pitch_deg', 0.0)
-        self.declare_parameter('hfov_deg', 0.0)
+        self.declare_parameter('hfov_deg', 61.0)
+        # Lens (and laser) height above flat ground; 0 = unknown (not sent). 62 in on santacruz.
+        self.declare_parameter('camera_height_m', 1.575)
         # Spectrometer and laser ranger mounted along this camera's axis; '' = camera only.
         # /spectrometer is [integration_us, N counts, N wavelengths_nm]. fov is the full
-        # acceptance cone (25 deg for a bare 0.22 NA fibre, 14 for the bare f/4 port);
-        # boresight is where it points in the image, as fractions from the left and top.
+        # acceptance cone: 14 deg for the bare f/4 port, which is how it is mounted (25 with
+        # a bare 0.22 NA fibre); boresight is where it points in the image, as fractions
+        # from the left and top.
         self.declare_parameter('spectrometer_topic', '/spectrometer')
         self.declare_parameter('laser_topic', '/laser_distance')
-        self.declare_parameter('spectrometer_fov_deg', 25.0)
+        self.declare_parameter('spectrometer_fov_deg', spectral_product.BARE_PORT_FOV_DEG)
         self.declare_parameter('boresight_u', 0.5)
         self.declare_parameter('boresight_v', 0.5)
+        # The driver's status for each reading, and where DeepGIS's acquisition advice is
+        # passed on to it; '' = neither.
+        self.declare_parameter('acquisition_topic', '/spectrometer/acquisition')
+        self.declare_parameter('policy_topic', '/spectrometer/policy')
+        # MAVROS's raw MAVLink from the FCU, for the EKF pose on each keyframe; '' = none.
+        self.declare_parameter('mavlink_topic', '/uas1/mavlink_source')
 
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         self.p = p
@@ -149,10 +207,23 @@ class DeepGISKeyframePublisher(Node):
         self.pending = None       # (jpeg, meta, time): a frame waiting for its spectrum
         self.product_failures = 0
         self.products_sent = 0
+        self.acquisition = None   # (arrival time, the driver's status)
+        self.advice = None        # advice from DeepGIS not yet passed on (set by the uploader thread)
+        self.advice_said = None
+        self.policy_pub = None
+        self.odometry = deque(maxlen=FCU_KEEP)  # (ROS time s, ODOMETRY fields)
+        self.estimator = None     # (ROS time s, ESTIMATOR_STATUS fields)
+        self.fcu_heard = time.monotonic()
+        self.fcu_asked = -math.inf
+        self.meta_trimmed = False
 
         if p('spectrometer_topic'):
             self.create_subscription(Float64MultiArray, p('spectrometer_topic'), self.on_spectrum,
                                      qos_profile_sensor_data)
+            if p('acquisition_topic'):
+                self.create_subscription(String, p('acquisition_topic'), self.on_acquisition, 10)
+            if p('policy_topic'):
+                self.policy_pub = self.create_publisher(String, p('policy_topic'), 10)
             if p('laser_topic'):
                 self.create_subscription(Float64, p('laser_topic'), self.on_laser, qos_profile_sensor_data)
         ns = p('mavros_namespace').rstrip('/')
@@ -160,6 +231,10 @@ class DeepGISKeyframePublisher(Node):
         self.create_subscription(Float64, f'{ns}/global_position/compass_hdg', self.on_heading, qos_profile_sensor_data)
         self.create_subscription(TwistStamped, f'{ns}/local_position/velocity_local', self.on_velocity,
                                  qos_profile_sensor_data)
+        self.interval_cli = None
+        if p('mavlink_topic'):
+            self.create_subscription(Mavlink, p('mavlink_topic'), self.on_mavlink, qos_profile_sensor_data)
+            self.interval_cli = self.create_client(MessageInterval, f'{ns}/set_message_interval')
         self.outbox = queue.Queue(maxsize=1)
         threading.Thread(target=self.uploader, daemon=True).start()
         self.create_timer(1.0, self.tick)
@@ -177,6 +252,65 @@ class DeepGISKeyframePublisher(Node):
         self.speed = math.hypot(v.x, v.y)
         if self.speed >= COURSE_MIN_SPEED:
             self.course = math.degrees(math.atan2(v.x, v.y)) % 360.0
+
+    def on_mavlink(self, msg):
+        if msg.msgid == ODOMETRY_ID:
+            t = self.get_clock().now().nanoseconds * 1e-9
+            self.odometry.append((t, mavlink_fields(msg, ODOMETRY)))
+            self.fcu_heard = time.monotonic()
+        elif msg.msgid == ESTIMATOR_STATUS_ID:
+            t = self.get_clock().now().nanoseconds * 1e-9
+            self.estimator = (t, mavlink_fields(msg, ESTIMATOR_STATUS))
+
+    def ask_for_fcu_streams(self, now):
+        """extras.txt on the SD card sets the streams; this covers an FCU that booted without it."""
+        if (self.interval_cli is None or now - self.fcu_heard < FCU_SILENT_SEC
+                or now - self.fcu_asked < FCU_ASK_EVERY_SEC or not self.interval_cli.service_is_ready()):
+            return
+        self.fcu_asked = now
+        for msg_id, rate in FCU_STREAMS:
+            self.interval_cli.call_async(MessageInterval.Request(message_id=msg_id, message_rate=rate))
+        self.get_logger().warn('No EKF ODOMETRY from the FCU; asked for the streams again')
+
+    def fcu_pose_at(self, t):
+        """The EKF pose nearest ROS time t, as sent in X-Frame-Meta, or None."""
+        if not self.odometry:
+            return None
+        rt, v = min(self.odometry, key=lambda s: abs(s[0] - t))
+        if abs(rt - t) > FCU_MATCH_SEC:
+            return None
+        w, x, y, z = v[4:8]
+        pose = {
+            'src': 'px4_odometry',
+            'dt_s': round(rt - t, 3),
+            't_boot_us': v[0],
+            'frame_id': v[56], 'child_frame_id': v[57],
+            'reset': v[58], 'estimator': v[59], 'quality': v[60],
+            'q': [sig(c, 7) for c in (w, x, y, z)],
+            'rpy_deg': euler_deg(w, x, y, z) if all(map(math.isfinite, (w, x, y, z))) else None,
+            'pos_m': [sig(c, 7) for c in v[1:4]],
+            'vel_mps': [sig(c, 5) for c in v[8:11]],
+            'rates_rps': [sig(c, 5) for c in v[11:14]],
+            'pose_cov': [sig(c, 4) for c in v[14:35]],
+            'vel_cov': [sig(c, 4) for c in v[35:56]],
+            'mount': {'pitch_deg': float(self.p('pitch_deg')), 'hfov_deg': float(self.p('hfov_deg'))},
+        }
+        if self.p('camera_height_m') > 0:
+            pose['mount']['height_m'] = float(self.p('camera_height_m'))
+        fix = self.current_fix()
+        if fix is not None and fix.position_covariance_type > 0:
+            c = fix.position_covariance
+            pose['gps'] = {'h_var_m2': sig(max(c[0], c[4]), 4), 'v_var_m2': sig(c[8], 4),
+                           'cov_type': int(fix.position_covariance_type)}
+        if self.estimator is not None and abs(self.estimator[0] - t) <= ESTIMATOR_FRESH_SEC:
+            e = self.estimator[1]
+            pose['ekf'] = {
+                'flags': e[9],
+                'pos_h_acc_m': sig(e[7], 4), 'pos_v_acc_m': sig(e[8], 4),
+                # test ratios: velocity, horizontal and vertical position, magnetometer, height above ground, airspeed
+                'ratios': [sig(c, 4) for c in e[1:7]],
+            }
+        return pose
 
     def current_heading(self):
         if (self.heading is not None and math.isfinite(self.heading)
@@ -207,6 +341,23 @@ class DeepGISKeyframePublisher(Node):
     def on_laser(self, msg):
         self.laser.append((time.monotonic(), float(msg.data)))
 
+    def on_acquisition(self, msg):
+        try:
+            status = json.loads(msg.data)
+        except ValueError:
+            return
+        if isinstance(status, dict):
+            self.acquisition = (time.monotonic(), status)
+
+    def acquisition_for(self, t, integration_us):
+        """The driver's status for the spectrum that arrived at t, or None. The driver sends
+        the status just before the spectrum it describes."""
+        if self.acquisition is None:
+            return None
+        at, status = self.acquisition
+        same = abs(float(status.get('integration_us', -1.0)) - float(integration_us)) < 1.0
+        return status if same and -STATUS_FRESH_SEC <= t - at <= STATUS_FRESH_SEC else None
+
     def on_spectrum(self, msg):
         self.spectrum = (time.monotonic(), msg.data)
         if self.pending is not None:
@@ -218,17 +369,19 @@ class DeepGISKeyframePublisher(Node):
         n = (len(data) - 1) // 2
         if n < 64:
             return None
-        integration_s = float(data[0]) * 1e-6
-        start = t - integration_s - 0.1
+        acquisition = self.acquisition_for(t, data[0])
+        # a reading may be several scans co-added: it took that many integration times
+        took_s = float(data[0]) * 1e-6 * max(1, int((acquisition or {}).get('scans', 1)))
+        start = t - took_s - 0.1
         ranges = [r for (lt, r) in self.laser if start <= lt <= t]
         product = spectral_product.build(
             np.asarray(data[1 + n:1 + 2 * n]), np.asarray(data[1:1 + n]), data[0], ranges,
             fov_deg=float(self.p('spectrometer_fov_deg')),
             boresight=(float(self.p('boresight_u')), float(self.p('boresight_v'))),
-            camera_hfov_deg=float(self.p('hfov_deg')))
+            camera_hfov_deg=float(self.p('hfov_deg')), acquisition=acquisition)
         if product is not None:
             # when the reading was integrated, in seconds relative to the camera frame
-            product['t_rel'] = [round(t - integration_s - frame_t, 2), round(t - frame_t, 2)]
+            product['t_rel'] = [round(t - took_s - frame_t, 2), round(t - frame_t, 2)]
         return product
 
     def send(self, spectrum):
@@ -246,8 +399,20 @@ class DeepGISKeyframePublisher(Node):
         except queue.Full:
             pass
 
+    def pass_on_advice(self):
+        advice, self.advice = self.advice, None
+        if advice is None or self.policy_pub is None:
+            return
+        self.policy_pub.publish(String(data=json.dumps(advice, separators=(',', ':'))))
+        said = (advice.get('target'), advice.get('band'), advice.get('window_ms'), advice.get('source'))
+        if said != self.advice_said:
+            self.advice_said = said
+            self.get_logger().info('Acquisition advice from DeepGIS passed to the spectrometer: %s' % json.dumps(advice))
+
     def tick(self):
         now = time.monotonic()
+        self.pass_on_advice()
+        self.ask_for_fcu_streams(now)
         if self.pending is not None and now - self.pending[2] > SPECTRUM_WAIT_SEC:
             self.send(None)
         if self.grab is not None:
@@ -306,6 +471,14 @@ class DeepGISKeyframePublisher(Node):
             meta['heading_deg'] = heading
         if self.speed is not None and math.isfinite(self.speed):
             meta['speed_mps'] = self.speed
+        fcu = self.fcu_pose_at(meta['captured'])
+        if fcu is not None:
+            meta['fcu_pose'] = fcu
+            if len(json.dumps(meta, separators=(',', ':'))) > META_MAX:
+                del meta['fcu_pose']
+                if not self.meta_trimmed:
+                    self.meta_trimmed = True
+                    self.get_logger().warn('fcu_pose left off a keyframe: X-Frame-Meta would be too long')
         body = jpg.tobytes()
         self.next_allowed = now + len(body) * 8 / (max(1.0, float(self.p('max_kbps'))) * 1000.0)
         self.pending = (body, meta, now)
@@ -317,7 +490,8 @@ class DeepGISKeyframePublisher(Node):
         while True:
             body, meta, product = self.outbox.get()
             try:
-                r = self.http.post(self.url, data=body, headers={'X-Frame-Meta': json.dumps(meta)}, timeout=15.0)
+                r = self.http.post(self.url, data=body,
+                                   headers={'X-Frame-Meta': json.dumps(meta, separators=(',', ':'))}, timeout=15.0)
             except requests.RequestException as e:
                 self._failed(f'{type(e).__name__}: {e}')
                 continue
@@ -347,6 +521,12 @@ class DeepGISKeyframePublisher(Node):
         if self.product_failures or self.products_sent == 1:
             self.get_logger().info(f'DeepGIS accepted spectral product ({len(payload)} B)')
         self.product_failures = 0
+        try:
+            advice = r.json().get('advice')
+        except ValueError:
+            advice = None
+        if isinstance(advice, dict):
+            self.advice = advice  # published by tick, on the executor's thread
 
     def _product_failed(self, why):
         self.product_failures += 1
