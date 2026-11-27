@@ -31,6 +31,16 @@ ESTIMATOR_STATUS accuracies, the GPS fix's position variance and the camera moun
 (pitch, field of view, height above ground). It is the body pose, not the camera's: the
 camera is mounted parallel to the controller, but the alignment is not calibrated.
 
+Without a compass the heading sent is the course over ground from the last time the rover
+moved. It is sent for COURSE_KEEP_SEC after that and then left out: a rover parked for
+longer may have been turned.
+
+Reference panel: with the instruments on a panel of known reflectance, set
+reference_reflectance to it (ros2 param set <node> reference_reflectance 0.5). A keyframe is
+taken at once and each spectral product is marked reference: {reflectance}, which DeepGIS
+uses to turn the readings around it into reflectance. The parameter returns to 0 after
+reference_hold_sec.
+
 Same bearer key as the pose publisher (key_file, mode 600).
 """
 
@@ -51,6 +61,7 @@ from geometry_msgs.msg import TwistStamped
 from mavros_msgs.msg import Mavlink
 from mavros_msgs.srv import MessageInterval
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, NavSatFix
 from std_msgs.msg import Float64, Float64MultiArray, String
@@ -64,6 +75,7 @@ STATUS_FRESH_SEC = 1.0     # the driver's status belongs to a spectrum that foll
 LASER_KEEP = 64            # laser samples kept (10 Hz: about 6 s)
 HEADING_FRESH_SEC = 3.0
 COURSE_MIN_SPEED = 0.5
+COURSE_KEEP_SEC = 3600.0   # how long the last course over ground stands in for a heading
 GRAB_TIMEOUT_SEC = 3.0
 EARTH_R = 6371000.0
 
@@ -170,6 +182,10 @@ class DeepGISKeyframePublisher(Node):
         self.declare_parameter('spectrometer_fov_deg', spectral_product.BARE_PORT_FOV_DEG)
         self.declare_parameter('boresight_u', 0.5)
         self.declare_parameter('boresight_v', 0.5)
+        # Reflectance of the reference panel the instruments are looking at (0.5 for a 50%
+        # grey card); 0 = not looking at one. Returns to 0 after reference_hold_sec.
+        self.declare_parameter('reference_reflectance', 0.0)
+        self.declare_parameter('reference_hold_sec', 120.0)
         # The driver's status for each reading, and where DeepGIS's acquisition advice is
         # passed on to it; '' = neither.
         self.declare_parameter('acquisition_topic', '/spectrometer/acquisition')
@@ -192,7 +208,10 @@ class DeepGISKeyframePublisher(Node):
         self.heading = None
         self.heading_t = 0.0
         self.course = None
+        self.course_t = 0.0
         self.speed = None
+        self.reference_on = False
+        self.reference_until = 0.0
 
         self.last_pos = None
         self.last_heading = None
@@ -251,7 +270,7 @@ class DeepGISKeyframePublisher(Node):
         v = msg.twist.linear
         self.speed = math.hypot(v.x, v.y)
         if self.speed >= COURSE_MIN_SPEED:
-            self.course = math.degrees(math.atan2(v.x, v.y)) % 360.0
+            self.course, self.course_t = math.degrees(math.atan2(v.x, v.y)) % 360.0, time.monotonic()
 
     def on_mavlink(self, msg):
         if msg.msgid == ODOMETRY_ID:
@@ -316,7 +335,26 @@ class DeepGISKeyframePublisher(Node):
         if (self.heading is not None and math.isfinite(self.heading)
                 and time.monotonic() - self.heading_t <= HEADING_FRESH_SEC):
             return self.heading
-        return self.course
+        if self.course is not None and time.monotonic() - self.course_t <= COURSE_KEEP_SEC:
+            return self.course
+        return None
+
+    def watch_reference(self, now):
+        """Start the reference panel mode when the parameter is set, and end it on time."""
+        rho = float(self.p('reference_reflectance'))
+        if rho <= 0.0:
+            self.reference_on = False
+            return
+        if not self.reference_on:
+            self.reference_on = True
+            self.reference_until = now + float(self.p('reference_hold_sec'))
+            self.last_sent = -math.inf  # read the panel now, not at the next heartbeat
+            self.get_logger().info(f'Reference panel mode: readings marked as a panel of reflectance {rho:g} '
+                                   f'for {float(self.p("reference_hold_sec")):.0f} s')
+        elif now > self.reference_until:
+            self.set_parameters([Parameter('reference_reflectance', Parameter.Type.DOUBLE, 0.0)])
+            self.reference_on = False
+            self.get_logger().info('Reference panel mode off')
 
     def current_fix(self):
         if self.fix is None or time.monotonic() - self.fix_t > FRESH_SEC:
@@ -382,6 +420,9 @@ class DeepGISKeyframePublisher(Node):
         if product is not None:
             # when the reading was integrated, in seconds relative to the camera frame
             product['t_rel'] = [round(t - took_s - frame_t, 2), round(t - frame_t, 2)]
+            rho = float(self.p('reference_reflectance'))
+            if 0.0 < rho <= 1.5:
+                product['reference'] = {'reflectance': rho}
         return product
 
     def send(self, spectrum):
@@ -413,6 +454,7 @@ class DeepGISKeyframePublisher(Node):
         now = time.monotonic()
         self.pass_on_advice()
         self.ask_for_fcu_streams(now)
+        self.watch_reference(now)
         if self.pending is not None and now - self.pending[2] > SPECTRUM_WAIT_SEC:
             self.send(None)
         if self.grab is not None:
