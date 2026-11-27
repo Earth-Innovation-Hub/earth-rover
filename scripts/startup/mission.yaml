@@ -169,10 +169,10 @@ services:
     wait_for: [path:/usr/bin/startxfce4]
     exec: 'exec bash ${EARTH_ROVER_HOME}/scripts/startup/vnc_server.sh'
     env:
-      VNC_INTERFACE: enp1s0
+      VNC_INTERFACE: wlp2s0
       VNC_DISPLAY: ":2"
       VNC_GEOMETRY: 1920x1080
-    description: TigerVNC XFCE desktop on :2 (port 5902), listening on the ethernet address only.
+    description: TigerVNC XFCE desktop on :2 (port 5902), listening on the wifi address only.
 
   # =========== Tier 5  --  on demand ==========================================
   - id: record
