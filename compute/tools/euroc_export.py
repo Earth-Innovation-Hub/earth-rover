@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Export an earth-rover MCAP drive to EuRoC layout for the ORB-SLAM3 examples."""
+"""Export an earth-rover drive (MCAP or sqlite3 bag) to EuRoC layout for the ORB-SLAM3 examples.
+
+usage: euroc_export.py BAG OUT [TOPIC_PREFIX]   (prefix = the twin's callsign namespace)"""
 import os, sys, csv, cv2, numpy as np, rosbag2_py
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image, Imu, NavSatFix
 from nav_msgs.msg import Odometry
 
 bag, out = sys.argv[1], sys.argv[2]
+pre = sys.argv[3].rstrip('/') if len(sys.argv) > 3 else ''
 W, H = 1024, 768
-cams = {'/stereo/left/image_raw': 'cam0', '/stereo/right/image_raw': 'cam1'}
-types = {'/mavros/imu/data_raw': Imu, '/mavros/global_position/raw/fix': NavSatFix,
-         '/mavros/local_position/odom': Odometry, **{k: Image for k in cams}}
+cams = {f'{pre}/stereo/left/image_raw': 'cam0', f'{pre}/stereo/right/image_raw': 'cam1'}
+IMU, FIX, ODOM = f'{pre}/mavros/imu/data_raw', f'{pre}/mavros/global_position/raw/fix', f'{pre}/mavros/local_position/odom'
+types = {IMU: Imu, FIX: NavSatFix, ODOM: Odometry, **{k: Image for k in cams}}
 for c in cams.values():
     os.makedirs(f'{out}/mav0/{c}/data', exist_ok=True)
 os.makedirs(f'{out}/mav0/imu0', exist_ok=True)
@@ -23,7 +26,9 @@ gps = csv.writer(open(f'{out}/ref/gps.csv', 'w')); gps.writerow(['t_ns', 'lat', 
 odo = csv.writer(open(f'{out}/ref/px4_odom.csv', 'w')); odo.writerow(['t_ns', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw', 'vx', 'vy', 'vz'])
 
 r = rosbag2_py.SequentialReader()
-r.open(rosbag2_py.StorageOptions(uri=bag, storage_id='mcap'), rosbag2_py.ConverterOptions('', ''))
+r.open(rosbag2_py.StorageOptions(uri=bag, storage_id=''), rosbag2_py.ConverterOptions('', ''))
+present = {t.name for t in r.get_all_topics_and_types()}
+types = {k: v for k, v in types.items() if k in present}
 r.set_filter(rosbag2_py.StorageFilter(topics=list(types)))
 bayer = {'bayer_gbrg8': cv2.COLOR_BayerGR2GRAY, 'bayer_rggb8': cv2.COLOR_BayerBG2GRAY,
          'bayer_grbg8': cv2.COLOR_BayerGB2GRAY, 'bayer_bggr8': cv2.COLOR_BayerRG2GRAY}
@@ -40,10 +45,10 @@ while r.has_next():
         g = cv2.resize(g, (W, H), interpolation=cv2.INTER_AREA)
         cv2.imwrite(f'{out}/mav0/{c}/data/{t}.png', g)
         camcsv[c].write(f'{t},{t}.png\n')
-    elif topic == '/mavros/imu/data_raw':
+    elif topic == IMU:
         w, a = m.angular_velocity, m.linear_acceleration
         imu.write(f'{t},{w.x:.9f},{w.y:.9f},{w.z:.9f},{a.x:.9f},{a.y:.9f},{a.z:.9f}\n')
-    elif topic == '/mavros/global_position/raw/fix':
+    elif topic == FIX:
         c = m.position_covariance
         gps.writerow([t, f'{m.latitude:.9f}', f'{m.longitude:.9f}', f'{m.altitude:.3f}', m.status.status, c[0], c[4], c[8]])
     else:

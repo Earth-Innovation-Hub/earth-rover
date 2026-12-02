@@ -38,25 +38,37 @@
         <geometry><box><size>0.70 0.48 0.015</size></box></geometry>
         <material><ambient>0.05 0.10 0.22 1</ambient><diffuse>0.08 0.16 0.40 1</diffuse></material>
       </visual>
+      <!-- Sensor rig: camera axes 1.575 m (62 in) above the ground, 0.28 m baseline,
+           VLP-16 on the bar at the centre of the baseline (optical centre 1.65 m). -->
       <visual name="mast">
-        <pose>-0.18 0 0.98 0 0 0</pose>
-        <geometry><cylinder><radius>0.016</radius><length>0.72</length></cylinder></geometry>
+        <pose>-0.18 0 1.0875 0 0 0</pose>
+        <geometry><cylinder><radius>0.016</radius><length>0.935</length></cylinder></geometry>
+        <material><ambient>0.55 0.55 0.52 1</ambient><diffuse>0.75 0.75 0.70 1</diffuse></material>
+      </visual>
+      <visual name="rig_arm">
+        <pose>-0.015 0 1.54 0 0 0</pose>
+        <geometry><box><size>0.37 0.04 0.02</size></box></geometry>
         <material><ambient>0.55 0.55 0.52 1</ambient><diffuse>0.75 0.75 0.70 1</diffuse></material>
       </visual>
       <visual name="sensor_bar">
-        <pose>-0.12 0 1.22 0 0 0</pose>
-        <geometry><box><size>0.10 0.26 0.07</size></box></geometry>
+        <pose>0.15 0 1.54 0 0 0</pose>
+        <geometry><box><size>0.06 0.38 0.02</size></box></geometry>
         <material><ambient>0.08 0.08 0.08 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material>
       </visual>
       <visual name="camera_left">
-        <pose>-0.06 0.07 1.22 0 0.25 0</pose>
-        <geometry><box><size>0.06 0.04 0.04</size></box></geometry>
+        <pose>0.12 0.14 1.575 0 0 0</pose>
+        <geometry><box><size>0.08 0.04 0.04</size></box></geometry>
         <material><ambient>0.02 0.02 0.02 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material>
       </visual>
       <visual name="camera_right">
-        <pose>-0.06 -0.07 1.22 0 0.25 0</pose>
-        <geometry><box><size>0.08 0.05 0.05</size></box></geometry>
+        <pose>0.11 -0.14 1.575 0 0 0</pose>
+        <geometry><box><size>0.10 0.05 0.05</size></box></geometry>
         <material><ambient>0.02 0.02 0.02 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material>
+      </visual>
+      <visual name="lidar_riser">
+        <pose>0.15 0 1.58 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.06</length></cylinder></geometry>
+        <material><ambient>0.08 0.08 0.08 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material>
       </visual>
       <sensor name="imu_sensor" type="imu">
         <always_on>1</always_on>
@@ -446,7 +458,7 @@
     <joint name="stereo_right_joint" type="fixed"><parent>base_link</parent><child>stereo_right_link</child></joint>
 
     <link name="velodyne_link">
-      <pose>0.0 0 1.75 0 0 0</pose>
+      <pose>0.15 0 1.65 0 0 0</pose>
       <inertial><mass>0.8</mass><inertia><ixx>1e-3</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1e-3</iyy><iyz>0</iyz><izz>1e-3</izz></inertia></inertial>
       <visual name="velodyne_visual">
         <geometry><cylinder><radius>0.052</radius><length>0.072</length></cylinder></geometry>

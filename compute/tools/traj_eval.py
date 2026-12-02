@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Compare an ORB-SLAM3 EuRoC trajectory with the drive's GPS track (local ENU)."""
+"""Compare an ORB-SLAM3 EuRoC trajectory with a reference track (local ENU).
+
+The reference is the drive's GPS (ref/gps.csv) or, for the twin, ground truth (t_ns,x,y,z,...)."""
 import sys, csv, numpy as np
 
 def load_traj(p):
@@ -9,7 +11,12 @@ def load_traj(p):
     return t, a[:, 1:4]
 
 def load_gps(p):
-    rows = [r for r in csv.DictReader(open(p)) if int(r['status']) >= 0]
+    rows = list(csv.DictReader(open(p)))
+    if 'x' in rows[0]:
+        t = np.array([int(r['t_ns']) for r in rows]) * 1e-9
+        xyz = np.array([[float(r['x']), float(r['y']), float(r['z'])] for r in rows])
+        return t, xyz - xyz[0]
+    rows = [r for r in rows if int(r['status']) >= 0]
     t = np.array([int(r['t_ns']) for r in rows]) * 1e-9
     lat = np.radians([float(r['lat']) for r in rows]); lon = np.radians([float(r['lon']) for r in rows])
     alt = np.array([float(r['alt']) for r in rows])
@@ -30,13 +37,13 @@ traj, gpsf, start_ns = sys.argv[1], sys.argv[2], (int(sys.argv[3]) if len(sys.ar
 tt, pt = load_traj(traj)
 tg, pg = load_gps(gpsf)
 seg = np.diff(pg[:, :2], axis=0); gps_len = np.linalg.norm(seg, axis=1).sum()
-print(f"gps: {len(tg)} fixes over {tg[-1]-tg[0]:.0f}s, horizontal path {gps_len:.0f} m")
+print(f"reference: {len(tg)} samples over {tg[-1]-tg[0]:.0f}s, horizontal path {gps_len:.0f} m")
 keep = (tg >= tt[0]) & (tg <= tt[-1])
 tg2, pg2 = tg[keep], pg[keep]
 ps = np.c_[[np.interp(tg2, tt, pt[:, i]) for i in range(3)]].T
 gap = np.array([np.min(np.abs(tt - x)) for x in tg2]); ok = gap < 0.2
 ps, pg2 = ps[ok], pg2[ok]
-print(f"slam: {len(tt)} poses, {tt[-1]-tt[0]:.0f}s span; {ok.sum()} gps fixes matched")
+print(f"slam: {len(tt)} poses, {tt[-1]-tt[0]:.0f}s span; {ok.sum()} reference samples matched")
 if start_ns:
     total = (tg[-1] - tg[0])
     print(f"tracked span covers {100*(tt[-1]-tt[0])/total:.0f}% of the drive")

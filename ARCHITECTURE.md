@@ -30,7 +30,8 @@ Camera geometry:
 - Both images are 2048 x 1536 global shutter, raw Bayer (`bayer_gbrg8`).
 - The two cameras are triggered together: left and right stamps differ by at most 0.4 ms.
 - **Baseline about 0.28 m** (11 in, measured by hand).
-- Lens height 1.575 m above flat ground, level, facing forward.
+- Lens height 1.575 m (62 in) above flat ground, level, facing forward.
+- The Velodyne sits on the camera bar, centred on the baseline, optical centre about 1.65 m up.
 
 The lenses are deliberately different: the wide camera is for tracking and context, the narrow one for detail
 at range (section 6).
@@ -169,9 +170,11 @@ its namespace, so the compute stack (section 8) cannot tell them apart:
 | `velodyne_points` | 16 beams, ±15°, 1,800 per revolution, 10 Hz | VLP-16, 10 Hz |
 
 Placement and bridging:
-- The cameras sit 1.575 m up, level, 0.28 m apart. The lidar is on top at 1.75 m; its real mount position is not
-  measured yet.
+- The cameras sit 1.575 m (62 in) up, level, 0.28 m apart, 0.15 m ahead of the body origin.
+- The VLP-16 sits on the camera bar, centred on the baseline, optical centre at 1.65 m.
 - The model is [`twin/earth_rover.model.sdf`](twin/earth_rover.model.sdf).
+- The camera-to-IMU transform is exact in the twin (IMU at the body origin), so twin runs separate calibration
+  faults from algorithm faults.
 - A lazy `ros_gz_bridge` publishes these topics only while something subscribes.
 - The twin's existing 5 Hz front camera stays for the LLM pilot and its detections.
 
@@ -179,11 +182,37 @@ Twin traffic stays on the twin's machine. The bridge that links the twin to the 
 explicit allow-list of small topics (PX4 state, mission supervisor events and commands), never images or point
 clouds.
 
+**Visual texture.** Flat-shaded boxes and a uniform ground give a feature tracker a few dozen corners per frame,
+so the world gets procedural textures ([`twin/make_textures.py`](twin/make_textures.py),
+[`twin/texture_world.py`](twin/texture_world.py)): asphalt and gravel ground tiles (about 5 mm per pixel) over
+50 x 50 m around home, and window and stain facades on every building. Visual only; collisions are unchanged. A
+wide-camera frame then gives about 1,450 ORB corners.
+
+**HUD debug image.** [`twin/hud_node.py`](twin/hud_node.py) publishes `hud/debug_image` (watch it with
+`rqt_image_view`). It draws what each layer is deciding:
+- Navigation: the executor's carrot and the orbit, the 1.8 m path corridor checked against lidar
+  (proceed or slow/replan), mode, speed and heading error.
+- SLAM front end: ORB corners, KLT tracks coloured by length, parallax, a keyframe rule (track ratio below 0.7 or
+  parallax above 40 px), and OK/WEAK/LOST health. If anything publishes `slam/pose` it is shown next to the EKF.
+- Semantic SLAM: map-prior buildings as 3D boxes, coloured by whether lidar points land on them (confirmed,
+  unconfirmed, prior only); lidar points classed ground, mapped structure or unmapped obstacle; unmapped
+  obstacle cells as new-landmark candidates; the narrow lens footprint (the fovea); and the next object to look
+  at.
+- Map alignment: each scan, a search over heading (±15°) and position (±1 m) that puts lidar structure onto the
+  map-prior footprints. In the first twin test the EKF heading was 6.8° off truth; the alignment recovered
+  exactly that (lidar on the map 52% before, 100% after). This is the measurement the map/object alignment
+  factor in section 6 adds.
+- Right column: the narrow camera, and a north-up 60 m mini-map with footprints, lidar classes, the trail and both
+  lenses' fields of view.
+
+The HUD uses the rover's own estimate (PX4 odometry, interpolated to each image's and scan's timestamp), never
+the simulator's truth, so the same node can run against the real rover.
+
 Known gaps:
 - The twin runs ROS 2 Humble; the rover and the compute stack run Jazzy.
 - The twin has no Bayer pattern and no lens distortion.
 - The narrow lens's field of view is estimated.
-- The lidar's position on the rover is assumed.
+- The lidar's position on the real rover is assumed to match the twin.
 
 ## 8. Compute stack (`rover-compute`)
 
