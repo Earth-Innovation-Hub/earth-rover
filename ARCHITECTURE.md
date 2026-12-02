@@ -1,0 +1,236 @@
+# Earth Rover architecture
+
+How the Earth Rover is built and how its software fits together: the vehicle and its sensors, the onboard
+software, the link to DeepGIS, the SLAM design, the digital twin, and the containerized compute stack that runs
+against both. The [README](README.md) covers bring-up and day-to-day commands; this document covers the design
+and the current state. Last updated 2 December 2026.
+
+## 1. Vehicle
+
+A 26" Schwinn adult tricycle with a 1 kW front hub motor, a slip-clutch steering actuator, rear solar panels and a
+sprung payload mast (see the README's System Description and Mobility sections). The Pixhawk drives traction (a
+separate 300 W controller, for safety) and steering, so the same vehicle can be ridden, driven from a ground
+station, or run autonomously. Data collection runs in all three modes; most recorded drives so far were ridden.
+
+## 2. Sensors
+
+| Sensor | Interface | ROS 2 topic | Rate | Notes |
+|---|---|---|---|---|
+| Grasshopper3 GS3-U3-32S4C, **left = wide** | USB 3 (Spinnaker) | `/stereo/left/image_raw` | 15 Hz | Edmund Optics #33-301 6 mm f/1.85, ~61° horizontal, about -11% barrel distortion; corners vignetted |
+| Grasshopper3 GS3-U3-32S4C, **right = narrow** | USB 3 (Spinnaker) | `/stereo/right/image_raw` | 15 Hz | ~1.8x the left camera's focal length (~36° horizontal, estimated from image scale; not yet calibrated) |
+| Pixhawk (Cube, PX4 1.17) IMU | MAVROS over FTDI serial | `/mavros/imu/data_raw` | 85-100 Hz | Raw (gravity included); stamped on the rover's clock |
+| Here+ GNSS | Pixhawk | `/mavros/global_position/raw/fix` | 5 Hz | PX4 EKF2 fuses it with the IMU; `/mavros/local_position/odom` is the fused estimate |
+| Velodyne VLP-16 | Ethernet, UDP 2368 | `/velodyne_points` | 10 Hz | Waits for packets; shares the wired port, so it is absent when that port carries a network cable |
+| Laser ranger | USB serial | `/laser_distance` | | Boresighted with the spectrometer |
+| Ocean Optics Flame spectrometer | USB | spectrum + plot image | | Field readings for DeepGIS |
+| RTL-SDR | USB | `/adsb/...` | | ADS-B receiver-position estimation (`radio_vio`) |
+| Optional | | | | Prophesee event camera, RealSense, Coral TPU, MicaSense Altum |
+
+Camera geometry:
+- Both images are 2048 x 1536 global shutter, raw Bayer (`bayer_gbrg8`).
+- The two cameras are triggered together: left and right stamps differ by at most 0.4 ms.
+- **Baseline about 0.28 m** (11 in, measured by hand).
+- Lens height 1.575 m above flat ground, level, facing forward.
+
+The lenses are deliberately different: the wide camera is for tracking and context, the narrow one for detail
+at range (section 6).
+
+Earlier text in this repo had the lenses the other way round (narrow left, wide right). Recordings from May 2026
+show the wide lens on the left already. The ORB-SLAM3 settings named `Grasshopper3_Right` / `gh.yaml` hold the
+**wide** lens calibration (fx 1722.7 px at 2048 wide, k1 -0.283), so they belong to the left camera.
+
+## 3. Compute
+
+| Today | Planned |
+|---|---|
+| Intel i7-11800H, 32 GB, no GPU, Ubuntu 24.04, ROS 2 Jazzy | Add a **Jetson AGX Orin** alongside it: the Orin takes cameras, SLAM and GPU work, the i7 keeps the existing services |
+
+Until the Orin is fitted, a GPU workstation runs the same compute stack in a container (section 8).
+
+## 4. Onboard software
+
+- **ROS 2 Jazzy, Fast DDS** with a tuned profile (`/etc/ros2/fastdds-tuned.xml`, discovery range SUBNET). ROS
+  command-line tools only see the rover's topics with that profile set.
+- **Supervision:** `systemd --user` units generated from
+  [`scripts/startup/mission.yaml`](scripts/startup/mission.yaml), in tiers:
+  1. Vehicle link: MAVROS and the DeepGIS telemetry, pose and keyframe publishers.
+  2. Sensor drivers: they wait for their hardware and restart forever.
+  3. Web bridge: rosbridge and web video.
+  4. Application: the Vehicle Control Station and a VNC desktop.
+  5. On demand: recording, rqt and the kiosk.
+- **Recording:** `record_bag.launch.py`, rosbag2 MCAP to `~/earth-rover-bags`. It refuses to start with less than
+  20 GB free.
+
+## 5. Link to DeepGIS
+
+The rover reaches the DeepGIS server over an outbound-only WireGuard overlay, so it needs no inbound ports
+wherever it is parked. It sends four streams:
+
+| Stream | Content |
+|---|---|
+| Telemetry | MAVROS odometry and GPS, spooled when the link is weak |
+| Pose | The live position on the DeepGIS globe |
+| Keyframes | A left-camera frame every 10 m, 30° turn or 30 s |
+| Field readings | Spectrometer readings with the laser range and the Pixhawk EKF pose (`fcu_pose`: attitude, covariances, estimator flags) |
+
+On the server, the field readings are aimed at the ground through the EKF attitude and become evidence on
+entities in the world model.
+
+## 6. SLAM design
+
+The goal is a semantic SLAM system that uses the unmatched lens pair, can run with or without the lidar, and
+writes its objects into the DeepGIS world model.
+
+### Layers
+
+- **Front end (15 Hz).** ORB-SLAM3 mono-inertial on the **wide** camera plus the IMU, for pose and keyframes.
+  This layer can be swapped out; the later stages may feed feature tracks straight into the back end.
+- **Back end (keyframe rate, about 1-2 Hz).** A factor graph in GTSAM, solved incrementally with iSAM2. A
+  fixed-lag smoother keeps the local estimate current, and a global pose graph holds the whole drive.
+  - Variables: keyframe poses, velocities, IMU biases, and object landmarks.
+- **Semantic layer.** It runs on keyframes:
+  - The narrow camera classifies objects at range.
+  - The wide camera labels the context.
+  - Each object keeps a probability for each category, updated per observation the way DeepGIS tracks beliefs.
+
+### Factors
+
+Each factor is added only when its sensor or data is present:
+
+| Factor | Source | Gives |
+|---|---|---|
+| IMU preintegration | Pixhawk IMU | Motion between keyframes, gravity direction |
+| Visual odometry between keyframes | Front end, wide camera | Relative pose (scale-free alone) |
+| Unmatched-lens projection | Overlap of the wide and narrow views | **Metric depth, which fixes monocular scale** |
+| Ground-vehicle motion constraint | Rover kinematics | Less drift; scale on flat ground |
+| GPS | Raw fix, with outlier rejection | Global anchor |
+| Lidar scan matching | FAST-LIO2 / KISS-ICP, only when the lidar is mounted | Strong relative pose and geometry |
+| Object observation | Narrow-camera detections plus depth | Landmarks tied to poses |
+| Aerial prior | A DeepGIS entity's position and uncertainty | Global position without GPS; object-level loop closures |
+| Visual loop closure | Place recognition | Corrects drift on revisits |
+
+GTSAM's built-in stereo factor assumes two identical rectified cameras. With unmatched lenses, each camera gets
+its own projection factor with its own calibration instead.
+
+### What is new here
+
+Each piece has related work. The combination is the contribution:
+- The narrow camera works as a **semantic fovea**: it has about 1.8x the angular resolution, so it classifies
+  objects at about 1.8x the range.
+- The two views overlap over the narrow field of view, and the **28 cm baseline gives metric depth there**. That
+  removes the scale problem of monocular-inertial SLAM on a ground vehicle without needing GPS or lidar. Outside
+  the overlap, a monocular depth network fills in, with its scale anchored to the overlap.
+- The **lidar is optional, and a teacher when present.** Its points are factors when it is mounted, and drives
+  with lidar train the stereo and monocular depth networks (and their uncertainty) used on drives without it.
+- **The map is anchored to an aerial world model.** Rover objects are matched to DeepGIS entities from aerial
+  captures. The match gives global constraints, and the rover's view updates the entity's beliefs. DeepGIS's
+  next-view sampler, which scores captures by the information they add, can choose headings that put uncertain
+  entities in the narrow camera.
+
+Matching detections to DeepGIS entities starts as an outlier-tolerant step that keeps a match when it agrees and
+drops it when it doesn't. Multi-hypothesis or hybrid discrete matching is a research step for later.
+
+### Stages
+
+1. Mono-inertial on the wide camera, plus GPS.
+2. Add depth from the overlap and the narrow-camera semantics.
+3. Add lidar factors and the lidar-teacher training.
+4. Register against DeepGIS entities and steer by information gain.
+
+The design is the same on the rover and on its twin (section 7).
+
+### Status (2 December 2026)
+
+- ORB-SLAM3 builds on the rover. The ROS 2 wrapper
+  ([darknight-007/ros2_orb_slam3](https://github.com/darknight-007/ros2_orb_slam3)) has mono-inertial support in
+  its working tree, not yet committed.
+- An offline run of the May 5 afternoon drive used the *narrow* camera with the *wide* lens calibration. It lost
+  tracking constantly, which the lens mix-up explains. The rerun on the wide camera is next.
+- The bags record no `camera_info` (no calibration).
+- The rider's head appears at the bottom of the wide view in ridden drives, and must be masked.
+- The narrow camera often saturates, because each camera runs its own auto-exposure.
+
+## 7. Digital twin
+
+The twin is a PX4 SITL rover (airframe 4024, Gazebo model `earth_rover`) running in a Gazebo world built with
+the DeepGIS create-twin pipeline (OpenStreetMap buildings as static boxes). It runs on a lab GPU machine. Its
+topics sit under its callsign namespace (`/<callsign>/...`) on its own ROS domain.
+
+**Sensor parity with the real rover.** The twin carries the same sensor set under the same topic names, below
+its namespace, so the compute stack (section 8) cannot tell them apart:
+
+| Topic (below the twin namespace) | Twin | Real rover |
+|---|---|---|
+| `stereo/left/image_raw` | 1024 x 768 mono, 61.4°, 15 Hz | 2048 x 1536 Bayer, ~61°, 15 Hz |
+| `stereo/right/image_raw` | 1024 x 768 mono, 36.5°, 15 Hz | 2048 x 1536 Bayer, ~36° (estimated), 15 Hz |
+| `stereo/{left,right}/camera_info` | Exact intrinsics | Not published yet |
+| `mavros/imu/data_raw` | 250 Hz, gravity included | 85-100 Hz |
+| `mavros/global_position/raw/fix` | Simulated fix | 5 Hz |
+| `velodyne_points` | 16 beams, ±15°, 1,800 per revolution, 10 Hz | VLP-16, 10 Hz |
+
+Placement and bridging:
+- The cameras sit 1.575 m up, level, 0.28 m apart. The lidar is on top at 1.75 m; its real mount position is not
+  measured yet.
+- The model is [`twin/earth_rover.model.sdf`](twin/earth_rover.model.sdf).
+- A lazy `ros_gz_bridge` publishes these topics only while something subscribes.
+- The twin's existing 5 Hz front camera stays for the LLM pilot and its detections.
+
+Twin traffic stays on the twin's machine. The bridge that links the twin to the lab's ROS network forwards only an
+explicit allow-list of small topics (PX4 state, mission supervisor events and commands), never images or point
+clouds.
+
+Known gaps:
+- The twin runs ROS 2 Humble; the rover and the compute stack run Jazzy.
+- The twin has no Bayer pattern and no lens distortion.
+- The narrow lens's field of view is estimated.
+- The lidar's position on the rover is assumed.
+
+## 8. Compute stack (`rover-compute`)
+
+One container image holds the SLAM and semantics stack. It is a stand-in for the Orin's software.
+
+Contents (recipe in [`compute/Dockerfile`](compute/Dockerfile)):
+- CUDA 12.6 (the version JetPack 6.2 ships for the Orin).
+- ROS 2 Jazzy.
+- Pangolin 0.9.1.
+- ORB-SLAM3 (the same fork as the rover), built for C++17, with every example forced headless.
+- Later: GTSAM, segmentation and depth models.
+
+Two instances share one GPU:
+- **compute-twin** joins the twin's network namespace and sees only the twin's topics.
+- **compute-rover** runs on the host network and sees the real rover's topics over the local network.
+- Same image and configuration; only the topic namespace differs.
+
+When the Orin is fitted, compute-rover moves onto it (an arm64 build of the same recipe), and the GPU workstation
+keeps compute-twin.
+
+## 9. Recorded drives
+
+| Drive (local time) | Length | Cameras | IMU (raw) | GPS | Lidar |
+|---|---|---|---|---|---|
+| 2026-05-05 morning | 16.8 min | Left only, 15 Hz (compressed) | 86 Hz | 5 Hz | 10 Hz |
+| 2026-05-05 afternoon | 12.3 min | **Both, raw + compressed, 15 Hz** | 89 Hz | 5 Hz | **10 Hz** |
+| 2026-06-02 | | (file not indexed; recording was cut off) | | | |
+| 2026-10-07 | 11.9 min | Both, compressed, 15 Hz | 82 Hz | 5 Hz | none |
+| 2026-10-08 | 9.0 min | Both, compressed, 15 Hz | 88 Hz | 5 Hz | none |
+
+The May 5 afternoon drive has every sensor and is the reference for testing all stages offline.
+
+## 10. Open items
+
+Calibration and timing:
+- Calibrate both cameras and the pair with a checkerboard (Kalibr and OpenCV handle unmatched lenses), and
+  publish `camera_info`.
+- Calibrate the camera-to-IMU mounting with Kalibr.
+- Run the IMU at 200 Hz or more with time sync over PX4's uXRCE-DDS bridge (`px4_msgs` and `px4_ros_com` are in
+  the workspace).
+- Trigger the cameras from the Pixhawk, so frames carry autopilot timestamps.
+
+Data and code:
+- Record a new drive with the current lenses and the lidar: still at the start, slow, with turns and one loop.
+- Commit the mono-inertial wrapper changes in `ros2_orb_slam3`.
+
+Configuration:
+- Lock the exposure ratio between the two cameras.
+- Measure the lidar's mount position.
+- Bring the twin to Jazzy, or confirm that Humble-Jazzy DDS interop holds for these message types.
