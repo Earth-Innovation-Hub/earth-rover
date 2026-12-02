@@ -1,0 +1,10 @@
+# Mapping layer on top of rover-compute: lidar odometry (KISS-ICP), factor graph (GTSAM), and the
+# exploration/mapping nodes in compute/mapping. Build after compute/Dockerfile:
+#   docker build -f Dockerfile.mapping -t rover-compute:mapping .
+FROM rover-compute:dev
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-scipy \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip3 install --no-cache-dir --break-system-packages kiss-icp==1.3.0
+# GTSAM has no stable cp312 wheel yet; the pinned nightly needs only NumPy at run time (pytest is for its tests).
+RUN pip3 install --no-cache-dir --break-system-packages --no-deps gtsam-develop==4.3.2.dev202612020150 \
+    && python3 -c "import gtsam, kiss_icp; gtsam.ISAM2(); print('gtsam + kiss_icp ok')"

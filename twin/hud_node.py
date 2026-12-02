@@ -25,6 +25,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image, PointCloud2
 from std_msgs.msg import String
 from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import OccupancyGrid
 from px4_msgs.msg import VehicleOdometry, VehicleStatus, TrajectorySetpoint
 
 W, H = 1024, 768
@@ -44,6 +45,15 @@ def quat_to_R(w, x, y, z):
     return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
                      [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
                      [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+
+
+def load_prior_json(path):
+    try:
+        doc = json.load(open(path))
+    except (OSError, ValueError):
+        return []
+    return [{'name': o['id'], 'c': np.array(o['center'], float), 'yaw': float(o['yaw']), 's': np.array(o['size'], float)}
+            for o in doc.get('objects', []) if o.get('category') == 'building']
 
 
 def load_buildings(path):
@@ -70,9 +80,11 @@ class Hud(Node):
         super().__init__('rover_hud')
         self.ns = self.declare_parameter('ns', '/rover').value.rstrip('/')
         world = self.declare_parameter('world', '').value
+        prior = self.declare_parameter('prior', '').value
         rate = float(self.declare_parameter('rate_hz', 3.0).value)
-        self.buildings = load_buildings(world)
-        self.get_logger().info(f'{len(self.buildings)} map-prior buildings from {world}')
+        self.buildings = load_prior_json(prior) if prior else load_buildings(world)
+        self.get_logger().info(f'{len(self.buildings)} map-prior buildings from {prior or world}')
+        self.mapdoc, self.grid = None, None
         q = qos_profile_sensor_data
         ns = self.ns
         self.img_l = self.img_r = self.cloud = None
@@ -89,6 +101,8 @@ class Hud(Node):
         self.create_subscription(PoseStamped, f'{ns}/slam/pose', lambda m: setattr(self, 'slam', (time.time(), m)), 10)
         self.create_subscription(String, f'{ns}/mission_supervisor/command', self.on_cmd, 10)
         self.create_subscription(String, f'{ns}/mission_supervisor/event', self.on_event, 10)
+        self.create_subscription(String, f'{ns}/map/objects', self.on_mapdoc, 1)
+        self.create_subscription(OccupancyGrid, f'{ns}/map/occupancy', self.on_grid, 1)
         self.pub = self.create_publisher(Image, f'{ns}/hud/debug_image', 2)
         self.orb = cv2.ORB_create(1500, 1.2, 8, 31, 0, 2, cv2.ORB_HARRIS_SCORE, 31, 20)
         self.prev_gray, self.pts, self.tracks = None, None, []
@@ -103,6 +117,16 @@ class Hud(Node):
             return
         self.lpos = m
         self.odom_buf.append((m.timestamp_sample * 1e-6, np.array(m.position, float), [float(v) for v in m.q]))
+
+    def on_mapdoc(self, m):
+        try:
+            self.mapdoc = (time.time(), json.loads(m.data))
+        except ValueError:
+            pass
+
+    def on_grid(self, m):
+        a = np.array(m.data, np.int8).reshape(m.info.height, m.info.width)
+        self.grid = (a, m.info.resolution, m.info.origin.position.x, m.info.origin.position.y)
 
     def on_sp(self, m):
         if not math.isnan(m.position[0]):
@@ -396,6 +420,11 @@ class Hud(Node):
             hits = sem['hits'].get(i, 0)
             state = 'confirmed' if hits >= 20 else 'prior only' if dist > 45 else 'unconfirmed'
             col = GREEN if state == 'confirmed' else YELLOW if state == 'unconfirmed' else GREY
+            mst = self.map_building(b['name'])
+            if mst.get('state') == 'missing':
+                state, col = 'MISSING (mapper)', MAGENTA
+            elif mst.get('state') == 'shifted':
+                state, col = f"SHIFTED E{mst['shift_e']:+.1f} N{mst['shift_n']:+.1f} (mapper)", ORANGE
             sem['in_view'].append((dist, b['name'], state, hits, i))
             for a, bb in ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)):
                 self.draw_segment(img, corners[a], corners[bb], pose, col, 1)
@@ -404,11 +433,38 @@ class Hud(Node):
             if 0 <= lab[0] < W - 150 and 20 <= lab[1] < H:
                 cv2.putText(img, f"{b['name']} {state} {dist:.0f}m", (int(lab[0]), int(lab[1]) - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
         sem['in_view'].sort()
+        self.draw_map_objects(img, pose)
         for cell in sem['unmapped_cells']:
             uv, z = self.project_world(np.array([[cell[0], cell[1], 0.5]]), pose)
             if z[0] > 0.5 and 0 <= uv[0, 0] < W and 0 <= uv[0, 1] < H:
                 cv2.drawMarker(img, tuple(int(v) for v in uv[0]), RED, cv2.MARKER_TILTED_CROSS, 14, 2)
         return sem
+
+    def map_doc(self):
+        return self.mapdoc[1] if self.mapdoc and time.time() - self.mapdoc[0] < 10 else {}
+
+    def map_building(self, name):
+        return self.map_doc().get('buildings', {}).get(name, {})
+
+    def draw_map_objects(self, img, pose):
+        """The mapper's new objects (not in the prior) as labelled 3D boxes."""
+        cols = {'car': (0, 140, 255), 'tree': (60, 200, 60), 'container': (0, 90, 220), 'barrier': (255, 255, 0), 'unknown': RED}
+        for o in self.map_doc().get('objects', []):
+            c, L, wd, h, yaw = np.array(o['center']), o['length'], o['width'], max(o['height'], 0.3), o['yaw']
+            ca, sa = math.cos(yaw), math.sin(yaw)
+            corners = [[c[0] + ca * dx - sa * dy, c[1] + sa * dx + ca * dy, z]
+                       for z in (0.0, h) for dx, dy in ((L / 2, wd / 2), (-L / 2, wd / 2), (-L / 2, -wd / 2), (L / 2, -wd / 2))]
+            uv, z = self.project_world(np.array(corners), pose)
+            if not ((z > 0.5) & (uv[:, 0] > -100) & (uv[:, 0] < W + 100)).any():
+                continue
+            col = cols.get(o['category'], RED)
+            for a, b in ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)):
+                self.draw_segment(img, corners[a], corners[b], pose, col, 2)
+            top = uv[z > 0.5]
+            lab = top[np.argmin(top[:, 1])]
+            if 0 <= lab[0] < W - 120 and 30 <= lab[1] < H:
+                cv2.putText(img, f"NEW {o['category']} p{o['p_exists']:.2f} {o['id']}", (int(lab[0]), int(lab[1]) - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
 
     def navigation(self, img, pose, sem):
         p, R = pose
@@ -478,6 +534,20 @@ class Hud(Node):
             ce, cn = p[1], p[0]
             k = S / 60.0
             to_px = lambda e, n: (int(S / 2 + (e - ce) * k), int(S / 2 - (n - cn) * k))
+            if self.grid is not None:
+                a, res, ox, oy = self.grid
+                ii, jj = np.meshgrid(np.arange(S), np.arange(S))
+                ge = ce + (ii - S / 2) / k
+                gn = cn - (jj - S / 2) / k
+                gx, gy = ((ge - ox) / res).astype(int), ((gn - oy) / res).astype(int)
+                ok = (gx >= 0) & (gy >= 0) & (gx < a.shape[1]) & (gy < a.shape[0])
+                v = np.full((S, S), -1, np.int16)
+                v[ok] = a[gy[ok], gx[ok]]
+                mm[(v >= 0) & (v < 35)] = (58, 58, 58)
+                mm[v >= 65] = (210, 210, 210)
+            doc = self.map_doc()
+            for f in doc.get('frontiers', [])[:15]:
+                cv2.circle(mm, to_px(*f['center']), max(2, min(6, f['cells'] // 20)), (255, 140, 0), 1, cv2.LINE_AA)
             for i, b in enumerate(self.buildings):
                 c, s = math.cos(b['yaw']), math.sin(b['yaw'])
                 hx, hy = b['s'][0] / 2, b['s'][1] / 2
@@ -507,7 +577,15 @@ class Hud(Node):
                 cv2.polylines(mm, [np.array(pts, np.int32)], True, col, 1, cv2.LINE_AA)
             tip = to_px(ce + 2.5 * math.sin(yaw), cn + 2.5 * math.cos(yaw))
             cv2.arrowedLine(mm, (S // 2, S // 2), tip, WHITE, 2, cv2.LINE_AA, tipLength=0.4)
-        cv2.putText(mm, 'N^  60 m  map prior / lidar / trail', (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, WHITE, 1, cv2.LINE_AA)
+            for o in doc.get('objects', []):
+                cv2.circle(mm, to_px(*o['center']), 4, (0, 140, 255), 1, cv2.LINE_AA)
+            if self.slam and time.time() - self.slam[0] < 3:
+                sp = self.slam[1].pose
+                yaw_s = 2 * math.atan2(sp.orientation.z, sp.orientation.w)
+                a0 = to_px(sp.position.x, sp.position.y)
+                cv2.arrowedLine(mm, a0, to_px(sp.position.x + 2.5 * math.cos(yaw_s), sp.position.y + 2.5 * math.sin(yaw_s)),
+                                YELLOW, 2, cv2.LINE_AA, tipLength=0.4)
+        cv2.putText(mm, 'N^ 60 m  grid / prior / frontiers / SLAM(yellow)', (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, WHITE, 1, cv2.LINE_AA)
         canvas[y0:y0 + S, x0:x0 + S] = mm
         leg = [('ground', GREY), ('map+lidar', GREEN), ('unmapped', RED), ('corners', CYAN), ('plan', ORANGE)]
         for j, (t, c) in enumerate(leg):
@@ -532,12 +610,27 @@ class Hud(Node):
         kf = '  KEYFRAME' if self.kf_flash > 0 else ''
         self.kf_flash -= 1
         lines.append((f"SLAM front end {fe['health']}: ORB {fe['orb']}, KLT tracks {fe['tracks']}, parallax {fe['parallax']:.0f}px, KFs {self.kf_count}{kf}", hc))
-        if self.slam and time.time() - self.slam[0] < 2.0 and pose is not None:
-            sp = self.slam[1].pose.position
-            p = pose[0]
-            lines.append((f"     back end pose ({sp.x:.1f}, {sp.y:.1f}); EKF ({p[0]:.1f}, {p[1]:.1f})", GREEN))
+        doc = self.map_doc()
+        if self.slam and time.time() - self.slam[0] < 3.0 and pose is not None:
+            sp = self.slam[1].pose
+            p, R = pose
+            yaw_s = math.degrees(2 * math.atan2(sp.orientation.z, sp.orientation.w))
+            hdg_s, hdg_e = (90 - yaw_s) % 360, math.degrees(math.atan2(R[1, 0], R[0, 0])) % 360
+            d = math.hypot(sp.position.x - p[1], sp.position.y - p[0])
+            f = doc.get('factors', {})
+            lines.append((f"     back end (lidar graph): kf {doc.get('keyframes', 0)}, factors odom {f.get('odom', 0)} gps {f.get('gps', 0)} "
+                          f"map-align {f.get('align', 0)}; SLAM vs EKF {d:.1f} m, heading {hdg_s:.1f} vs {hdg_e:.1f}", GREEN))
         else:
-            lines.append(('     back end: no /slam/pose (ORB-SLAM3 runs offline on rover-compute)', GREY))
+            lines.append(('     back end: no slam/pose yet (mapper not running)', GREY))
+        if doc:
+            st = {}
+            for v in doc.get('buildings', {}).values():
+                st[v['state']] = st.get(v['state'], 0) + 1
+            cats = {}
+            for o in doc.get('objects', []):
+                cats[o['category']] = cats.get(o['category'], 0) + 1
+            lines.append((f"MAP  known {doc.get('known_m2', 0):.0f} m2; new objects {cats or 0}; prior buildings {st}; "
+                          f"frontiers {len(doc.get('frontiers', []))}", CYAN))
         al = self.align
         if pose is not None and al.get('n'):
             hdg = lambda P: math.degrees(math.atan2(P[1][1, 0], P[1][0, 0])) % 360
