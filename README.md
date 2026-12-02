@@ -22,7 +22,7 @@ This prototype is a 26" Schwinn adult tricycle frame, augmented with a front ele
 - **Energy sequestration**: 2 x 100W ultralight panels, mounted on rear boom for aerodynamic shape; regenerative braking
 - **Compute**: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz, 32GB RAM, 512GB internal SSD, 2TB external SSD; Google Coral Tensor Processing Unit (TPU)
 - **Avionics**: Pixhawk 2.1 Flight Controller, PX4 open source autopilot software stack; Here+ GPS with RTK option
-- **Sensor suite**: PointGrey Grasshopper3 with narrow angle (left) and wide angle (right) lenses; MicaSense Altum 6 band multi-spectral camera triggered by flight controller, 100m LiDARLite LASER ranger; OceanOptics FLAME UV-VIS-NIR spectrometer; Intel RealSense T265 tracking camera
+- **Sensor suite**: PointGrey Grasshopper3 stereo pair (~0.28 m baseline) with wide angle (left, 6 mm) and narrow angle (right) lenses; MicaSense Altum 6 band multi-spectral camera triggered by flight controller, 100m LiDARLite LASER ranger; OceanOptics FLAME UV-VIS-NIR spectrometer; Intel RealSense T265 tracking camera
 - **Communication**: Ubiquiti networks 2.4GHz AirMax PicoStation access point; WiFi hotspot on onboard compute; 915 MHz telemetry radio to Pixhawk; 2.4GHz DSMX RC transmitter to Pixhawk. Optional SDR (HydraSDR, RTL-SDR) for ADS-B and spectrum monitoring — install helpers live under [`packages/radio_vio/scripts/`](packages/radio_vio/scripts/); launch `sdr.launch.py`, `adsb.launch.py`, `rtl_sdr.launch.py`, and `rtl_adsb.launch.py` via **`ros2 launch radio_vio …`**.
 
 ![image](https://github.com/user-attachments/assets/836d27e1-4022-4540-929a-9dad2fe70606)
@@ -595,11 +595,11 @@ ORBSLAM3_NO_VIEWER=1 ./scripts/run_orbslam3_right_rosbag.sh --bag <bag> ...
 - ORB-SLAM3 libraries at **`ORB_SLAM3_ROOT_DIR`** (default
   `~/ORB-SLAM3-STEREO-FIXED`); `LD_LIBRARY_PATH` is extended by the script.
 - **`~/ros2_ws/src/orbslam3_ros2/vocabulary/ORBvoc.txt`**
-- Settings YAML — default **`config/monocular/gh.yaml`** (narrow-angle
-  calibration from [`external/patches/orbslam3_gh_monocular.yaml`](external/patches/orbslam3_gh_monocular.yaml)).
-  The **right** camera in the bag is the **wide-angle** Grasshopper; intrinsics
-  will be approximate until a dedicated `*_wide.yaml` exists
-  (see docstring in [`scripts/orbslam3_right_rosbag.launch.py`](scripts/orbslam3_right_rosbag.launch.py)).
+- Settings YAML — default **`config/monocular/gh.yaml`** (from
+  [`external/patches/orbslam3_gh_monocular.yaml`](external/patches/orbslam3_gh_monocular.yaml)).
+  That calibration (fx 1722.7 px at 2048 wide, about 6 mm) is the **wide-angle left** lens; the **right** camera
+  has the **narrow** lens and no calibration yet, so run this wrapper with `--bayer-topic /stereo/left/image_raw`
+  until a narrow-lens YAML exists. See [`ARCHITECTURE.md`](ARCHITECTURE.md) section 2.
 
 **Outputs:** `reports/orbslam3_right/<bag_basename>/` receives
 `*_CameraTrajectory.txt`, `*_KeyFrameTrajectory.txt`, and log files. The script
@@ -667,7 +667,7 @@ The main physical Pixhawk path on the rover is an FTDI serial-by-id link at
 ```bash
 ros2 launch mavros px4.launch \
   fcu_url:="/dev/serial/by-id/usb-FTDI_TTL232R-3V3_FTD16B5P-if00-port0:921600" \
-  gcs_url:="udp://@192.168.0.6:14550"
+  gcs_url:="udp://@<rover-address>:14550"
 ```
 
 For the `deepgis_vehicles` C++ bridge:
@@ -684,6 +684,7 @@ permissions, and alternate baud/device paths.
 
 Top-level docs tracked in this repo:
 
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Vehicle, sensors, onboard software, DeepGIS link, SLAM design (factor graph, unmatched-lens stereo, optional lidar), digital twin, and the `rover-compute` container.
 - [`CONNECTION_GUIDE.md`](CONNECTION_GUIDE.md) — Connecting to Pixhawk via MAVROS2 (serial-by-id, USB, ACM, SITL).
 - [`DEEPGIS_TELEMETRY_README.md`](DEEPGIS_TELEMETRY_README.md) — DeepGIS telemetry publisher (continuous geospatial uplink from the rover).
 - [`QUICK_START_TELEMETRY.md`](QUICK_START_TELEMETRY.md) — Quick-start guide for the DeepGIS telemetry stack.
