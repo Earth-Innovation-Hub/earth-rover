@@ -120,6 +120,9 @@ class Explorer(Node):
         self.save_dir = P('save_dir', '')
         self.service = bool(P('service', False))
         self.nav_budget = float(P('navigate_budget_s', 600.0))
+        # back home is anywhere this close: home is often in clutter (pads, trees, the tower), and driving
+        # deeper into it for the last metre is how a rover without reverse gets wedged
+        self.home_r = float(P('home_radius_m', 5.0))
         self.max_r0, self.budget0 = self.max_r, self.budget
         ns = self.ns
         self.grid = self.doc = self.pose = None
@@ -256,6 +259,7 @@ class Explorer(Node):
             if f:
                 self.focus = (float(f['e']), float(f['n']), float(f.get('radius_m') or 15.0))
             self.target = self.home if c.get('return_home', True) else None
+            self.arrive_r = self.home_r
             what = f'explore for {self.budget:.0f} s within {self.max_r:.0f} m' + (
                 f', around ({self.focus[0]:.1f}, {self.focus[1]:.1f}) r {self.focus[2]:.0f} m' if self.focus else '')
         else:
@@ -690,7 +694,10 @@ class Explorer(Node):
             return
         if pick is None:
             homing = self.homing = True
-            if self.target is None or math.dist(self.pose, self.target) < self.arrive_r:
+            if self.target is not None and math.dist(self.pose, self.target) < self.arrive_r:
+                self.finish('arrived' if self.mode == 'navigate' else None)   # it got there while this planned
+                return
+            if self.target is None:
                 # a tree that never left the rover means it is parked where no forward arc gets out
                 self.finish('explored' if tree.n >= self.BOXED_IN else
                             f'boxed in: no forward way out from here (tree of {tree.n} nodes)')
@@ -700,7 +707,8 @@ class Explorer(Node):
                 self.tree_pub.publish(self.tree_msg(tree))
             # stop where it can turn round and leave: home is often cluttered (pads, the tower), and a
             # rover without reverse parked nose-in at it cannot start the next session
-            cost, node = tree.cost_near_safe(T, max(self.arrive_r - 0.5, 1.0))
+            # measured from the target, as arrival is, so the node it stops at counts as arrived
+            cost, node = tree.cost_near_safe(self.target, max(self.arrive_r - 0.5, 1.0))
             tail = None
             if node < 0:
                 cost, node = tree.connect(T, 6.0)   # a car reaches a point from a few metres back, not beside it
