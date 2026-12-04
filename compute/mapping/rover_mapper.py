@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Earth rover live mapper, lidar first: pose graph + occupancy grid + semantic object map + frontiers.
 
-Pose graph (GTSAM iSAM2, SE(2), one node per keyframe every 1 m or 10 deg):
+Pose graph (GTSAM iSAM2, SE(2), one node per keyframe every 1 m or 10 deg of odometry, or 1 m of GPS):
   lidar odometry  KISS-ICP between consecutive keyframes, each scan's initial guess rotated by the gyro
-                  (mavros/imu/data_raw) integrated since the last scan
-  GPS             position prior from NavSatFix (heading left free)
+                  (mavros/imu/data_raw) integrated since the last scan; on open ground ICP can stall
+                  (flat terrain constrains no horizontal motion) or replay its constant-velocity guess,
+                  so a step that disagrees with GPS over the same interval keeps its rotation, and its
+                  translation becomes the forward chord the GPS saw, weakened to gps_sigma
+  GPS             position prior from NavSatFix, and a robust heading prior from the GPS course on
+                  steps of 1.2 m or more turning under 60 deg (the rover drives forward; gps_course:=false if not)
   map alignment   pose prior from matching the scan's structure to the map-prior footprints (robust);
                   buildings the semantic layer has marked missing or shifted are left out of the match
 Occupancy grid: 0.25 m log-odds with a max-height layer, rays in 2D, rebuilt from the optimised keyframe poses.
@@ -23,7 +27,8 @@ Outputs under <ns>/: slam/pose (PoseStamped, map = world ENU), map/occupancy (Oc
 map/objects (String, JSON), slam/status (String, JSON).
 
 Threads: the cloud callback only runs KISS-ICP (it must see every scan; odometry across skipped scans
-fails) and queues keyframes; a worker thread owns the graph, the grid and the semantic layer.
+fails) and queues keyframes; IMU and GPS callbacks run beside it, so a scan's gyro samples are in before
+it is registered; a worker thread owns the graph, the grid and the semantic layer.
 
 ROS 2 scene outputs (scene_outputs.py): map/local (rolling costmap), map/cloud, map/markers, slam/path,
 TF map -> <ns>/slam_base_link. A String on <ns>/map/save names a directory to write the map_server
@@ -42,8 +47,10 @@ from geometry_msgs.msg import PoseStamped, TransformStamped
 from kiss_icp.config import KISSConfig
 from kiss_icp.kiss_icp import KissICP
 from nav_msgs.msg import OccupancyGrid, Path
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from scipy import ndimage
 from sensor_msgs.msg import Image, Imu, NavSatFix, PointCloud2
 from std_msgs.msg import String
@@ -116,6 +123,7 @@ class Mapper(Node):
         self.lidar_xyz = np.array(P('lidar_xyz', [0.15, 0.0, 1.65]), float)
         self.res, half = float(P('res', 0.25)), float(P('half_extent', 60.0))
         self.gps_sigma = float(P('gps_sigma', 1.0))
+        self.gps_course = bool(P('gps_course', True))
         self.ground = P('ground', 'plane')
         prior_path = P('prior', '')
         self.prior = json.load(open(prior_path)).get('objects', []) if prior_path else []
@@ -151,14 +159,20 @@ class Mapper(Node):
         self.snap = None                   # (optimised pose, odom) of the newest processed keyframe
         self.scans = 0
         self.fixes = []                    # (t, e, n)
-        self.counts = {'odom': 0, 'gps': 0, 'align': 0}
+        self.counts = {'odom': 0, 'gps': 0, 'align': 0, 'odom_weak': 0, 'course': 0}
         self.align_last, self.bstate, self.objects, self.frontiers, self.next_id = {}, {}, [], [], 0
         self.last_rebuild, self.t0, self.t_rebuild = 0, time.time(), 0.0
         self.rebuild_s = float(P('rebuild_s', 20.0))
         q, ns = qos_profile_sensor_data, self.ns
-        self.create_subscription(PointCloud2, f'{ns}/velodyne_points', self.on_cloud, q)
-        self.create_subscription(NavSatFix, f'{ns}/mavros/global_position/raw/fix', self.on_fix, q)
-        self.create_subscription(Imu, f'{ns}/mavros/imu/data_raw', self.on_imu, q)
+        # IMU and GPS on their own thread with deep queues: a scan's ICP takes longer than five IMU samples,
+        # and a scan needs the gyro samples up to its own stamp before it can be registered
+        deep = lambda n: QoSProfile(depth=n, reliability=ReliabilityPolicy.BEST_EFFORT)
+        inputs = MutuallyExclusiveCallbackGroup()
+        self.create_subscription(Imu, f'{ns}/mavros/imu/data_raw', self.on_imu, deep(500), callback_group=inputs)
+        self.create_subscription(NavSatFix, f'{ns}/mavros/global_position/raw/fix', self.on_fix, deep(100), callback_group=inputs)
+        self.create_subscription(PointCloud2, f'{ns}/velodyne_points', self.on_cloud, q,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
+        self.gyro_miss = 0
         self.elev_pub = self.create_publisher(Image, f'{ns}/map/elevation', 1)
         self.pose_pub = self.create_publisher(PoseStamped, f'{ns}/slam/pose', 10)
         self.grid_pub = self.create_publisher(OccupancyGrid, f'{ns}/map/occupancy', 1)
@@ -179,11 +193,11 @@ class Mapper(Node):
         last_maps = time.time()
         while rclpy.ok():
             try:
-                t, odom, body, zb = self.kf_q.get(timeout=0.5)
+                t, odom, body, zb, fix = self.kf_q.get(timeout=0.5)
                 if not self.kfs:
-                    self.init_graph(t, odom, body, zb)
+                    self.init_graph(t, odom, body, zb, fix)
                 else:
-                    self.add_keyframe(t, odom, body, zb, self.kfs[-1]['odom'].between(odom))
+                    self.add_keyframe(t, odom, body, zb, self.kfs[-1]['odom'].between(odom), fix)
                 if self.kfs:
                     self.snap = (self.est.atPose2(len(self.kfs) - 1), self.kfs[-1]['odom'])
             except queue.Empty:
@@ -246,7 +260,7 @@ class Mapper(Node):
         """Body points rotated into the gravity-levelled, heading-aligned frame, and the body's height.
         Tilt from the accelerometer over the last second (at 1 m/s on a 2.6 m turn the centripetal part
         is ~2 deg); KISS-ICP's attitude only without an IMU."""
-        a = [s[1:] for s in self.acc_hist if t - 1.0 <= s[0] <= t + 0.05]
+        a = [s[1:] for s in list(self.acc_hist) if t - 1.0 <= s[0] <= t + 0.05]
         if len(a) >= 10:
             Rlev = level_from(np.mean(a, axis=0))
         else:
@@ -306,33 +320,44 @@ class Mapper(Node):
             return
         Rg = None
         if self.gyro_prior and self.t_scan is not None:
-            Rg = gyro_rotation([s for s in self.gyro if self.t_scan - 0.1 <= s[0] <= t + 0.1], self.t_scan, t)
+            t_wait = time.time()
+            while self.gyro and self.gyro[-1][0] < t - 0.02 and time.time() - t_wait < 0.2:
+                time.sleep(0.005)
+            Rg = gyro_rotation([s for s in list(self.gyro) if self.t_scan - 0.1 <= s[0] <= t + 0.1], self.t_scan, t)
             if Rg is not None:
                 self.kiss.last_delta[:3, :3] = Rg            # the lidar is not rotated on the body
+            else:
+                self.gyro_miss += 1
         self.t_scan = t
         self.register(pts, Rg)
         T = self.kiss.last_pose.copy()                      # odom <- lidar
         T[:3, 3] -= T[:3, :3] @ self.lidar_xyz              # odom <- body (lidar is not rotated)
         odom = gtsam.Pose2(T[0, 3], T[1, 3], math.atan2(T[1, 0], T[0, 0]))
         self.scans += 1
+        fix = self.fix_at(t)
         if not self.kfs:
-            if self.kf_q.empty() and self.fix_at(t) is not None:
-                self.kf_q.put((t, odom, *self.levelled(T, pts, t)))
-                self.queued_odom, self.queued_t = odom, t
+            if self.kf_q.empty() and fix is not None:
+                self.kf_q.put((t, odom, *self.levelled(T, pts, t), fix))
+                self.queued_odom, self.queued_t, self.queued_fix = odom, t, fix
             return
         d = self.queued_odom.between(odom)
-        # the first few keyframes come on time as well, so a rover at rest still builds a first map
+        qf = getattr(self, 'queued_fix', None)
+        # the first few keyframes come on time as well, so a rover at rest still builds a first map;
+        # GPS movement makes one too, or a stalled ICP would stop the graph (and its GPS factors) altogether
         if (math.hypot(d.x(), d.y()) >= 1.0 or abs(d.theta()) >= math.radians(10)
+                or (fix is not None and qf is not None and math.hypot(fix[1] - qf[1], fix[2] - qf[2]) >= 1.0)
                 or (len(self.kfs) + self.kf_q.qsize() < 5 and t - self.queued_t >= 1.0)):
-            self.kf_q.put((t, odom, *self.levelled(T, pts, t)))
+            # the fix is taken here: the worker can lag the scans by longer than the fix buffer holds
+            self.kf_q.put((t, odom, *self.levelled(T, pts, t), fix))
             self.queued_odom, self.queued_t = odom, t
+            if fix is not None:
+                self.queued_fix = fix
         snap = self.snap
         if snap is not None:
             self.publish_pose(m.header.stamp, snap[0].compose(snap[1].between(odom)))
 
     # ---------------- graph
-    def init_graph(self, t, odom, body, zb):
-        f = self.fix_at(t)
+    def init_graph(self, t, odom, body, zb, f):
         if f is None:
             return
         _, e, n = f
@@ -344,23 +369,46 @@ class Mapper(Node):
         v.insert(0, x0)
         self.isam.update(g, v)
         self.est = self.isam.calculateEstimate()
-        self.kfs.append({'stamp': t, 'odom': odom, 'pts': body, 'zb': zb, 'used': (e, n)})
+        self.kfs.append({'stamp': t, 'odom': odom, 'pts': body, 'zb': zb, 'used': (e, n), 'fix': (e, n)})
         self.integrate(body, x0, zb)
         self.get_logger().info(f'initialised at E {e:.1f} N {n:.1f}, heading search {math.degrees(yaw):.0f} deg (ENU), structure on map {100 * frac:.0f}%')
 
-    def add_keyframe(self, t, odom, body, zb, d):
+    def add_keyframe(self, t, odom, body, zb, d, f):
         k = len(self.kfs)
         g, v = gtsam.NonlinearFactorGraph(), gtsam.Values()
         dist = math.hypot(d.x(), d.y())
-        g.add(gtsam.BetweenFactorPose2(k - 1, k, d, gtsam.noiseModel.Diagonal.Sigmas(
-            np.array([0.05 + 0.03 * dist, 0.05 + 0.03 * dist, math.radians(1.0) + 0.03 * abs(d.theta())]))))
-        self.counts['odom'] += 1
+        pf = self.kfs[-1].get('fix')
+        sig_xy = 0.05 + 0.03 * dist
         guess = self.est.atPose2(k - 1).compose(d)
-        f = self.fix_at(t)
+        if f is not None and pf is not None:
+            g_d = math.hypot(f[1] - pf[0], f[2] - pf[1])
+            # driving forward on an arc, the body-frame step is the GPS chord turned by half the rotation
+            chord = (g_d * math.cos(d.theta() / 2), g_d * math.sin(d.theta() / 2))
+            off = math.hypot(d.x() - chord[0], d.y() - chord[1]) if self.gps_course else abs(dist - g_d)
+            if off > 0.5 + 0.3 * g_d:
+                # ICP stalled or is replaying its constant-velocity guess (it can run on after a stop, or
+                # backwards after a turn): keep its gyro-held rotation, let GPS carry the translation
+                sig_xy = self.gps_sigma
+                if self.gps_course:
+                    d = gtsam.Pose2(chord[0], chord[1], d.theta())
+                guess = gtsam.Pose2(f[1], f[2], guess.theta())
+                self.counts['odom_weak'] += 1
+        g.add(gtsam.BetweenFactorPose2(k - 1, k, d, gtsam.noiseModel.Diagonal.Sigmas(
+            np.array([sig_xy, sig_xy, math.radians(1.0) + 0.03 * abs(d.theta())]))))
+        self.counts['odom'] += 1
         if f is not None:
-            g.add(gtsam.PriorFactorPose2(k, gtsam.Pose2(f[1], f[2], guess.theta()),
-                                         gtsam.noiseModel.Diagonal.Sigmas(np.array([self.gps_sigma, self.gps_sigma, 1e3]))))
+            # position only: a Pose2 prior with a loose heading still pulls the heading through SE(2)'s log map
+            g.add(gtsam.PoseTranslationPrior2D(k, gtsam.Point2(f[1], f[2]), gtsam.noiseModel.Isotropic.Sigma(2, self.gps_sigma)))
             self.counts['gps'] += 1
+            course = self.course_heading(k, f, odom) if self.gps_course else None
+            if course is not None:
+                th, sig = course
+                g.add(gtsam.PriorFactorPose2(k, gtsam.Pose2(guess.x(), guess.y(), th), gtsam.noiseModel.Robust.Create(
+                    gtsam.noiseModel.mEstimator.Huber.Create(1.345),
+                    gtsam.noiseModel.Diagonal.Sigmas(np.array([1e3, 1e3, sig])))))
+                self.counts['course'] += 1
+                if abs(wrap(guess.theta() - th)) > math.radians(30):
+                    guess = gtsam.Pose2(guess.x(), guess.y(), th)
         al = self.align(body, guess)
         if al:
             aligned = gtsam.Pose2(guess.x() + al['de'], guess.y() + al['dn'], guess.theta() + al['dyaw'])
@@ -372,6 +420,8 @@ class Mapper(Node):
         self.isam.update()
         self.est = self.isam.calculateEstimate()
         self.kfs.append({'stamp': t, 'odom': odom, 'pts': body, 'zb': zb})
+        if f is not None:
+            self.kfs[-1]['fix'] = (f[1], f[2])
         moved = max((math.hypot(self.est.atPose2(i).x() - kf.get('used', (0, 0))[0], self.est.atPose2(i).y() - kf.get('used', (0, 0))[1])
                      for i, kf in enumerate(self.kfs[:-1]) if 'used' in kf), default=0.0)
         # a rebuild costs every keyframe again: at most one per rebuild_s, in between integrate incrementally
@@ -381,6 +431,25 @@ class Mapper(Node):
         else:
             self.integrate(body, self.est.atPose2(k), zb)
             self.kfs[-1]['used'] = (self.est.atPose2(k).x(), self.est.atPose2(k).y())
+
+    def course_heading(self, k, f, odom, min_m=1.2, max_turn=math.radians(60), lookback=8):
+        """(heading, sigma) for keyframe k from the GPS course since the latest earlier keyframe at least
+        min_m back (within lookback), if odometry turned less than max_turn in between; else None.
+        On an arc of constant curvature the chord points along the heading halfway round, so the heading
+        is the course plus half the turn; sigma grows with the turn for arcs that are not constant."""
+        for j in range(len(self.kfs) - 1, max(-1, len(self.kfs) - 1 - lookback), -1):
+            pf = self.kfs[j].get('fix')
+            if pf is None:
+                continue
+            de, dn = f[1] - pf[0], f[2] - pf[1]
+            g_d = math.hypot(de, dn)
+            if g_d < min_m:
+                continue
+            turn = self.kfs[j]['odom'].between(odom).theta()
+            if abs(turn) >= max_turn:
+                return None
+            return wrap(math.atan2(dn, de) + turn / 2), max(math.radians(3), math.atan2(0.5, g_d)) + 0.25 * abs(turn)
+        return None
 
     # ---------------- map alignment (the semantic layer's localisation factor)
     def usable_prior(self, near, radius=70.0):
@@ -699,6 +768,7 @@ class Mapper(Node):
                                    + (f" icp-gyro yaw p50/max {np.median(self.gyro_dev):.2f}/{max(self.gyro_dev):.2f} deg, "
                                       f"gyro kept {np.mean(np.radians(self.gyro_dev) > self.icp_rot_gate):.0%}"
                                       if self.gyro_dev else '')
+                                   + f" gyro missing for {self.gyro_miss} scans"
                                    + (" icp sigma/correction/points p50 %.3f m / %.3f m / %d" %
                                       tuple(np.median(np.array(self.icp_stats), axis=0)) if self.icp_stats else ''))
 
@@ -706,8 +776,10 @@ class Mapper(Node):
 def main():
     rclpy.init()
     n = Mapper()
+    ex = MultiThreadedExecutor(num_threads=3)
+    ex.add_node(n)
     try:
-        rclpy.spin(n)
+        ex.spin()
     except KeyboardInterrupt:
         pass
 

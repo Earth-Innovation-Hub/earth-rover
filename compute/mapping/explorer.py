@@ -150,7 +150,8 @@ class Explorer(Node):
         self.reset_session()
         self.state, self.t0 = ('standby' if self.service else 'waiting'), None
         self.t_done, self.t_summary = 0.0, 0.0
-        self.create_timer(1.0, self.tick)
+        # planning takes seconds: tick on its own thread, so poses (and the sim clock) keep coming meanwhile
+        self.create_timer(1.0, self.tick, callback_group=MutuallyExclusiveCallbackGroup())
         # its own group: status keeps flowing while tick plans (tens of seconds on a loaded host),
         # or the supervisor takes the silence for a dead explorer
         self.create_timer(1.0, self.publish_status, callback_group=MutuallyExclusiveCallbackGroup())
@@ -488,6 +489,7 @@ class Explorer(Node):
         return dense[int(np.searchsorted(s, self.MIN_WP))]
 
     MIN_WP = 5.0
+    BOXED_IN = 20                                     # tree nodes under which the rover could not get out
 
     def choose(self, tree, cands):
         best = None
@@ -670,6 +672,7 @@ class Explorer(Node):
         if homing and math.dist(self.pose, self.target) < self.arrive_r:
             self.finish('arrived' if self.mode == 'navigate' else ('budget spent, back home' if over else None))
             return
+        started = (self.session, self.state)          # a stop or a new session can arrive while this plans
         clearance, unknown, org, elev = self.cost_grid()
         T = self.approach(clearance, org, self.target, self.arrive_r - 1.0) if self.object_id else self.target
         where = 'home' if self.mode == 'explore' else 'target'
@@ -688,13 +691,20 @@ class Explorer(Node):
         if pick is None:
             homing = self.homing = True
             if self.target is None or math.dist(self.pose, self.target) < self.arrive_r:
-                self.finish('explored')
+                # a tree that never left the rover means it is parked where no forward arc gets out
+                self.finish('explored' if tree.n >= self.BOXED_IN else
+                            f'boxed in: no forward way out from here (tree of {tree.n} nodes)')
                 return
             if targets != [T]:
                 tree = self.plan(clearance, unknown, org, [T], elev)
                 self.tree_pub.publish(self.tree_msg(tree))
-            cost, node = tree.connect(T, 6.0)   # a car reaches a point from a few metres back, not beside it
-            tail = T
+            # stop where it can turn round and leave: home is often cluttered (pads, the tower), and a
+            # rover without reverse parked nose-in at it cannot start the next session
+            cost, node = tree.cost_near_safe(T, max(self.arrive_r - 0.5, 1.0))
+            tail = None
+            if node < 0:
+                cost, node = tree.connect(T, 6.0)   # a car reaches a point from a few metres back, not beside it
+                tail = T
             if node < 0:
                 cost, node = tree.cost_near(T, 3.0)
                 tail = None
@@ -722,6 +732,8 @@ class Explorer(Node):
             goal = T
         else:
             _, goal, node, cost, cells = pick
+        if (self.session, self.state) != started:
+            return
         self.replans = 0
         dense = tree.densify(tree.shortcut(tree.path_poses(node, tail=tail), self.escape_m))
         self.goal = None if homing else goal
@@ -756,10 +768,16 @@ class Explorer(Node):
 def main():
     rclpy.init()
     n = Explorer()
-    ex = MultiThreadedExecutor(num_threads=2)
+    ex = MultiThreadedExecutor(num_threads=3)
     ex.add_node(n)
-    while rclpy.ok() and (n.service or n.state != 'done' or time.time() - n.t_done < 6.0):
-        ex.spin_once(timeout_sec=0.5)
+    try:
+        while rclpy.ok() and (n.service or n.state != 'done' or time.time() - n.t_done < 6.0):
+            ex.spin_once(timeout_sec=0.5)
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        if rclpy.ok():                        # a stop signal shuts rclpy down under spin_once
+            raise
 
 
 if __name__ == '__main__':
