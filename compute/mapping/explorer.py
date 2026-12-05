@@ -38,7 +38,8 @@ commanding the executor, so the mission supervisor checks every leg and can take
 time. A session ends in state 'done' with a result on explore/status, then the explorer stands by.
 Timers run on the SLAM pose stamps (sim time); a stamp jumping back (simulation reset) exits the
 process for its restart policy to bring back fresh."""
-import json, math, os, time
+import json, math, os, time, warnings
+import multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -59,6 +60,18 @@ from rrt_star import Footprint, RRTStarCar, Terrain, cs_path, cs_poses
 
 RES = 0.25
 BUILDINGS = ('building', 'house')
+
+
+def _grow_one(conn, make, grow, seed):
+    """Forked RRT* worker (Explorer.grow_forked): (True, the grown tree) or (False, the error) down conn."""
+    try:
+        # on a loaded host the simulator and SLAM come first; a tree only grows fewer nodes in its time
+        os.nice(10)
+        conn.send((True, grow(make(seed)).export()))
+    except BaseException as e:
+        conn.send((False, repr(e)))
+    finally:
+        conn.close()
 
 
 def in_polygon(x, y, poly):
@@ -165,14 +178,19 @@ class Explorer(Node):
         self.rrt_samples = int(P('rrt_samples', 2500))
         self.rrt_step = float(P('rrt_step_m', 4.0))
         self.rrt_bias = float(P('rrt_goal_bias', 0.2))
-        self.rrt_time = float(P('rrt_time_s', 0.0))   # wall seconds; 0 = always draw rrt_samples
+        self.rrt_time = float(P('rrt_time_s', 0.0))   # wall seconds after a target is reached; 0 = no wall
         # stop regardless after this (0 = only rrt_samples bounds a plan whose tree reaches no target)
         self.rrt_cap = float(P('rrt_time_cap_s', 2.0 * self.rrt_time))
-        self.rrt_patience = int(P('rrt_patience', 300))  # samples without a target getting cheaper
+        self.rrt_patience = int(P('rrt_patience', 120))  # samples without a target getting cheaper
+        # once a target is in the tree, keep polishing at most this long (0 = use only time_limit/patience)
+        self.rrt_polish = float(P('rrt_polish_s', 1.5))
+        # independent trees, each in a forked process; the one reaching the most targets most cheaply wins
+        self.rrt_trees = max(1, int(P('rrt_trees', 4)))
         # plan the next leg from the waypoint before arrival (0 = plan on arrival). Dispatch only
         # after confirmed arrival, near the predicted start, and after rechecking on the live map.
         self.preplan_m = float(P('preplan_m', 6.0))
         self.handover_m = float(P('handover_m', 3.0))
+        self._plan_terrain, self._plan_terrain_src = None, (None, None, None)   # margin table kept across plans
         # between cycles whose tree reached nothing: a stunted tree takes well under a second, and the replan
         # limits are there to let the map and the SLAM pose settle, not to be spent within a few seconds
         self.replan_wait = float(P('replan_wait_s', 3.0))
@@ -733,21 +751,92 @@ class Explorer(Node):
         t0 = time.time()
         terrain, gpu, t_ter = None, False, 0.0
         if elev is not None:
-            terrain = Terrain(elev, org, RES, **self.terrain_kw, void=void)
-            gpu = terrain.precompute((-1.0 / self.turn_r, 0.0, 1.0 / self.turn_r))
-            t_ter = time.time() - t0
-        tree = RRTStarCar(clearance, org, RES, self.fp, self.turn_r, unknown=unknown, step=self.rrt_step,
-                          unknown_cost=1.5, max_nodes=self.rrt_samples + 1, ds=0.25,
-                          terrain=terrain, terrain_cost=self.terrain_cost)
+            # the same map (these very arrays): keep the GPU margin table (precompute is ~100-500 ms). Held
+            # by reference and compared with `is`: an id() can come back on the next map's arrays
+            src = self._plan_terrain_src
+            if self._plan_terrain is not None and src[0] is elev and src[1] is void and src[2] == org:
+                terrain, gpu = self._plan_terrain, self._plan_terrain.table is not None
+            else:
+                terrain = Terrain(elev, org, RES, **self.terrain_kw, void=void)
+                gpu = terrain.precompute((-1.0 / self.turn_r, 0.0, 1.0 / self.turn_r))
+                t_ter = time.time() - t0
+                self._plan_terrain, self._plan_terrain_src = terrain, (elev, void, org)
         # the tip-over margin the rover stands at now, from the accelerometer (not where a plan ahead starts)
         m0 = terrain.margin_for_up(q['acc']) if terrain is not None and q['acc'] is not None else None
-        tree.grow(q['start'], q['yaw'], targets, self.rrt_samples, self.rrt_bias, start_skip=q['escape'],
-                  start_margin=m0, time_limit=self.rrt_time, time_cap=self.rrt_cap, patience=self.rrt_patience)
+        kw = dict(unknown=unknown, step=self.rrt_step, unknown_cost=1.5, max_nodes=self.rrt_samples + 1,
+                  ds=0.25, terrain=terrain, terrain_cost=self.terrain_cost)
+
+        def make(seed):
+            tr = RRTStarCar(clearance, org, RES, self.fp, self.turn_r, seed=seed, **kw)
+            # a goal is only where this leg aims; the waypoint actually driven to is held to exit_unknown
+            # (next_waypoint), and stricter here ruled out two frontiers in three, all at the edge of the seen
+            tr.stop_unknown = self.exit_unknown
+            return tr
+
+        def grow(tr):
+            return tr.grow(q['start'], q['yaw'], targets, self.rrt_samples, self.rrt_bias, start_skip=q['escape'],
+                           start_margin=m0, time_limit=self.rrt_time, time_cap=self.rrt_cap,
+                           patience=self.rrt_patience, polish_s=self.rrt_polish)
+
+        trees, n_trees = None, 1
+        if self.rrt_trees > 1 and targets:
+            seeds = [int(s) for s in np.random.default_rng().integers(0, 2 ** 62, self.rrt_trees)]
+            trees = self.grow_forked(make, grow, seeds)
+        if trees is None:
+            tree = grow(make(None))
+        else:
+            goals, n_trees = np.asarray(targets, float).reshape(-1, 2), len(trees)
+
+            def score(tr):
+                g = tr.goal_costs(goals, 6.0)
+                hit = np.isfinite(g)
+                # prefer any tree that reached a target, then the cheapest total among those reached
+                return (int(hit.sum()), -float(g[hit].sum()) if hit.any() else 0.0, tr.n)
+
+            tree = max(trees, key=score)
         stats = {'nodes': tree.n, 'edge_checks': tree.checks, 'plan_ms': round(1000 * (time.time() - t0)),
-                 'stop': tree.stop, 'ahead': q['ahead'],
+                 'stop': tree.stop, 'ahead': q['ahead'], 'trees': n_trees,
                  'terrain': 'gpu' if gpu else ('cpu' if terrain else 'off'), 'terrain_ms': round(1000 * t_ter),
                  'imu_margin_deg': None if m0 is None else round(math.degrees(m0), 1)}
         return tree, stats, terrain
+
+    FORK_SLACK_S = 10.0
+
+    def grow_forked(self, make, grow, seeds):
+        """One tree per seed, each in its own forked process (Python threads share one core: four
+        threaded trees grew a quarter of the nodes one tree did). The maps and the margin table reach the
+        workers copy-on-write; only the grown trees come back. None if the workers fail."""
+        ctx, jobs = mp.get_context('fork'), []
+        # every tree stops by time_cap; a worker past that is wedged (forked mid-lock), not slow
+        deadline = time.time() + (self.rrt_cap if self.rrt_cap > 0 else 30.0) + self.FORK_SLACK_S
+        try:
+            with warnings.catch_warnings():
+                # forking a threaded process: the workers run numpy only (no ROS, no CUDA, no logging)
+                warnings.simplefilter('ignore', DeprecationWarning)
+                for s in seeds:
+                    r, w = ctx.Pipe(duplex=False)
+                    p = ctx.Process(target=_grow_one, args=(w, make, grow, s), daemon=True)
+                    p.start()
+                    w.close()
+                    jobs.append((p, r))
+            grown = []
+            for p, r in jobs:
+                if not r.poll(max(0.0, deadline - time.time())):
+                    raise TimeoutError('worker overran its time cap')
+                ok, got = r.recv()
+                if not ok:
+                    raise RuntimeError(got)
+                grown.append(got)
+        except Exception as e:
+            self.get_logger().error(f'forked RRT* failed ({e!r}); growing one tree here')
+            return None
+        finally:
+            for p, r in jobs:
+                r.close()
+                if p.is_alive():
+                    p.kill()
+                p.join(1.0)
+        return [make(s).adopt(g) for s, g in zip(seeds, grown)]
 
     def tip_state(self):
         """(margin, pitch, roll) in degrees where the rover stands, from the map; None if unknown."""

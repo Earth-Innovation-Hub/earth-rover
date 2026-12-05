@@ -169,9 +169,19 @@ when CuPy is present).
   order, so most samples stop after the first chunk. A rewire must save at least 5 cm.
 - 70% of samples fall in ellipses around rover and targets (1.5 x the straight-line distance), the rest
   over all free cells.
-- A plan stops once a node is within 6 m of a target and either `rrt_time_s` has passed or 300 samples go by
-  without a new target reached or a 2% drop in the reached targets' total cost; `rrt_time_cap_s` (default
-  2 x `rrt_time_s`) stops it regardless. The log line says which (`converged`, `time limit`, `time cap`).
+- A plan stops once a node is within 6 m of a target and either `rrt_polish_s` (default 1.5) has passed since
+  that first reach, or `rrt_time_s` (ceiling), or `rrt_patience` samples go by without a new target or a 2%
+  drop in the reached targets' total cost; `rrt_time_cap_s` (default 2 x `rrt_time_s`) stops it regardless.
+  The log line says which (`polish`, `converged`, `time limit`, `time cap`).
+- `rrt_trees` (default 4) independent trees, randomly seeded, each grow in a forked process: the maps and
+  the GPU margin table reach the workers copy-on-write and only the grown trees come back
+  (`RRTStarCar.export` / `adopt`). The tree reaching the most targets, then the cheapest, wins. Threads
+  did not work: the grow loop holds the GIL, and four threaded trees grew a quarter of the nodes one tree
+  did. A worker that errors or overruns `rrt_time_cap_s` is killed and the plan falls back to one tree in
+  the explorer. The margin table is reused while the map arrays are the same objects.
+- A frontier's goal node must leave room to turn round with at most `exit_unknown_frac` (0.75) of the
+  circle unseen, the same allowance as the waypoint actually dispatched; the old fixed 0.25 ruled out
+  about two frontiers in three, all of them at the edge of the seen ground.
 - Plans run on a worker thread. Within `preplan_m` (6 m) of the current waypoint the next leg can be planned
   from that pose ("planned ahead" in the log), but it is only dispatched after confirmed arrival and a
   recheck on the latest map — no speculative handoff while still driving the previous leg.
@@ -185,7 +195,8 @@ the axle. Dispatch and renewals need fresh pose / map / IMU; the active arc is m
 target. Tests: [`test_nav_safety.py`](compute/mapping/test_nav_safety.py),
 [`test_rrt_star.py`](compute/mapping/test_rrt_star.py).
 
-On the twin (480 x 480 grid, 12 targets) a plan takes 2.5-4.5 s instead of 10-11 s, at the same path cost.
+On the twin (480 x 480 grid, 12 targets) a plan takes 2.5-4.5 s instead of 10-11 s, at the same path cost;
+with forked trees, about 2 s live, each tree growing 300-350 nodes.
 
 ### Status (2 December 2026)
 

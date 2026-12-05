@@ -203,6 +203,28 @@ class RRTStarCarTests(unittest.TestCase):
         self.assertTrue(math.isfinite(t.connect((20, 10), 4.0)[0]))
         self.check_tree(t)
 
+    def test_polish_stops_soon_after_the_first_target(self):
+        free = np.ones((160, 160), bool)
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=11, max_nodes=20001)
+        t0 = time.time()
+        t.grow((10, 10), 0.0, targets=[(20, 10)], samples=20000, time_limit=60.0, patience=5000,
+               polish_s=0.4)
+        self.assertEqual(t.stop, 'polish')
+        self.assertLess(time.time() - t0, 2.5)
+        self.assertTrue(math.isfinite(t.connect((20, 10), 4.0)[0]))
+        self.check_tree(t)
+
+    def test_exported_tree_adopts_into_a_fresh_one(self):
+        free = wall_with_door()
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=12).grow((5, 5), 0.0, targets=[(35, 5)], samples=1500)
+        u = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R).adopt(t.export())
+        self.assertEqual((u.n, u.stop, u.checks), (t.n, t.stop, t.checks))
+        for k in RRTStarCar.GROWN:
+            np.testing.assert_array_equal(getattr(u, k)[:u.n], getattr(t, k)[:t.n])
+        self.assertEqual(u.children[:u.n], t.children[:t.n])
+        self.assertEqual(u.connect((35, 5), 4.0), t.connect((35, 5), 4.0))
+        self.check_tree(u)
+
     def test_time_cap_stops_without_a_target_in_reach(self):
         free = wall_with_door()
         free[60:68, 40:42] = False                            # no door

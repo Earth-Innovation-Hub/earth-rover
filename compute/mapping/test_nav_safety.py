@@ -134,6 +134,54 @@ def test_repeated_imu_stamps_do_not_keep_the_rover_enabled():
     assert Explorer.imu_fresh(node)
 
 
+def plan_node(trees):
+    from explorer import Explorer
+    node = SimpleNamespace(
+        turn_r=2.6, fp=Footprint(-.55, 1.63, 1.06, margin=.25), exit_unknown=.75,
+        terrain_kw=dict(contacts=[(1.3, 0.), (0., .47), (0., -.47)], cog=(.48, .45)),
+        rrt_samples=1500, rrt_step=4., rrt_bias=.2, terrain_cost=2., rrt_time=2., rrt_cap=4., rrt_patience=120,
+        rrt_polish=.3, rrt_trees=trees, _plan_terrain=None, _plan_terrain_src=(None, None, None),
+        FORK_SLACK_S=Explorer.FORK_SLACK_S,
+        get_logger=lambda: SimpleNamespace(error=lambda msg: (_ for _ in ()).throw(AssertionError(msg))))
+    node.grow_forked = lambda *a: Explorer.grow_forked(node, *a)
+    return node
+
+
+def test_forked_trees_come_back_whole_and_the_terrain_is_kept_per_map():
+    from explorer import Explorer
+    shape, org = (160, 160), (-20., -20.)
+    clearance, unknown, elev = np.full(shape, 10.), np.zeros(shape, bool), np.zeros(shape)
+    q = {'start': (0., 0.), 'yaw': 0., 'escape': 2., 'acc': None, 'ahead': False}
+    node = plan_node(3)
+    tree, stats, terrain = Explorer.plan(node, clearance, unknown, org, [(12., 6.)], elev, q)
+    assert stats['trees'] == 3 and tree.n > 20 and tree.stop in ('polish', 'converged', 'time limit')
+    assert tree.stop_unknown == .75
+    assert np.isfinite(tree.cost_near((12., 6.), 4.)[0])
+    for k in range(1, tree.n):
+        p = tree.parent[k]
+        c, h, _ = tree.car_edge(tree.P[p], tree.H[p], tree.P[k], 2. if p == 0 else 0.)
+        assert math.isfinite(c) and abs(tree.cost[k] - tree.cost[p] - c) < 1e-6
+        assert k in tree.children[p]
+    _, stats2, terrain2 = Explorer.plan(node, clearance, unknown, org, [(12., 6.)], elev, q)
+    assert terrain2 is terrain and stats2['terrain_ms'] == 0
+    _, _, terrain3 = Explorer.plan(node, clearance, unknown, org, [(12., 6.)], elev.copy(), q)
+    assert terrain3 is not terrain
+
+
+def test_a_wedged_or_failing_worker_falls_back_to_one_tree_here():
+    import time
+    from explorer import Explorer
+    node = plan_node(2)
+    node.rrt_cap, node.FORK_SLACK_S = .1, .2
+    errors = []
+    node.get_logger = lambda: SimpleNamespace(error=errors.append)
+    t0 = time.time()
+    assert Explorer.grow_forked(node, lambda s: None, lambda t: time.sleep(30), [1, 2]) is None
+    assert time.time() - t0 < 3. and 'TimeoutError' in errors[-1]
+    assert Explorer.grow_forked(node, lambda s: None, lambda t: 1 / 0, [1, 2]) is None
+    assert 'ZeroDivisionError' in errors[-1]
+
+
 def test_dispatch_accepts_supported_stop_and_rejects_dropoff_in_braking_envelope():
     from explorer import Explorer
     shape = (100, 100)

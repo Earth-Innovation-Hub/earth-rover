@@ -715,6 +715,26 @@ class RRTStarCar(RRTStar):
         self.max_subtree = max_subtree
         self.terrain, self.terrain_cost = terrain, float(terrain_cost)
         self.start_margin = None
+        self.stop_unknown = 0.25          # loopable(): share of the turn-out circle that may be unseen
+
+    GROWN = ('P', 'parent', 'cost', 'H')
+
+    def export(self):
+        """The grown tree without the maps it was grown on, small enough to send between processes."""
+        n = self.n
+        return {'n': n, **{k: getattr(self, k)[:n].copy() for k in self.GROWN}, 'children': self.children[:n],
+                'checks': self.checks, 'stop': getattr(self, 'stop', None), 'start_margin': self.start_margin,
+                'rejected': getattr(self, 'rejected', []), 'n_rejected': getattr(self, 'n_rejected', {})}
+
+    def adopt(self, s):
+        """Take over a tree export()ed from one built with the same arguments; returns self."""
+        n = s['n']
+        for k in self.GROWN:
+            getattr(self, k)[:n] = s[k]
+        self.children[:n] = s['children']
+        self.n, self.checks, self.stop, self.start_margin = n, s['checks'], s['stop'], s['start_margin']
+        self.rejected, self.n_rejected = s['rejected'], s['n_rejected']
+        return self
 
     def clear_at(self, poses, escape=0.0):
         """True if the footprint clears every pose and (with a terrain) every pose is stable."""
@@ -828,12 +848,13 @@ class RRTStarCar(RRTStar):
         return np.where(d <= reach, self.cost[:self.n, None] + d, np.inf).min(0)
 
     def grow(self, start, heading=0.0, targets=None, samples=2500, bias=0.15, start_skip=0.3, start_margin=None,
-             time_limit=0.0, reach=6.0, time_cap=None, patience=300, k_max=30):
+             time_limit=0.0, reach=6.0, time_cap=None, patience=300, k_max=30, polish_s=0.0):
         """Grow from pose (start, heading). start_skip: the escape distance (clear_at) on edges from the root.
         start_margin: the rover's tip-over margin now if measured (rad); otherwise read off the map.
-        time_limit (s, 0 = none): once some node is within reach of a target, stop at time_limit or as soon
-        as patience samples pass without a target being reached for the first time or the reached ones
-        getting 2% cheaper in total.
+        time_limit (s, 0 = none): once some node is within reach of a target, stop by this wall time, or
+        sooner when patience samples pass without a new target or a 2% cheaper total among the reached ones,
+        or (if polish_s > 0) polish_s after the first target was reached — the usual stop-and-go waste was
+        burning the full time_limit polishing a path that was already good enough to drive.
         time_cap (s; default 2 x time_limit, 0 = none): stop regardless. self.stop says why it stopped."""
         t0 = time.time()
         goals = None if targets is None or not len(targets) else np.asarray(targets, float).reshape(-1, 2)
@@ -849,24 +870,32 @@ class RRTStarCar(RRTStar):
             return self
         self.set_focus(start, goals)
         best_g = None if goals is None else np.full(len(goals), np.inf)
-        last_gain = 0
+        last_gain, reached_at = 0, None
         for i in range(samples):
             if self.n >= len(self.P):
                 self.stop = 'nodes'
                 break
-            if goals is not None and i % 25 == 24 and (time_limit > 0 or time_cap > 0):
+            if goals is not None and i % 25 == 24 and (time_limit > 0 or time_cap > 0 or polish_s > 0):
                 el = time.time() - t0
                 if time_cap > 0 and el > time_cap:
                     self.stop = 'time cap'
                     break
-                if time_limit > 0:
+                if time_limit > 0 or polish_s > 0:
                     g = self.goal_costs(goals, reach)
                     fin = np.isfinite(best_g)
                     if (np.isfinite(g) & ~fin).any() or g[fin].sum() < 0.98 * best_g[fin].sum() - 0.25:
                         best_g, last_gain = g, i
-                    if np.isfinite(g).any() and (el > time_limit or i - last_gain >= patience):
-                        self.stop = 'time limit' if el > time_limit else 'converged'
-                        break
+                    if not np.isfinite(g).any():
+                        pass
+                    else:
+                        if reached_at is None:
+                            reached_at = el
+                        polish_due = polish_s > 0 and el >= reached_at + polish_s
+                        limit_due = time_limit > 0 and el > time_limit
+                        if polish_due or limit_due or i - last_gain >= patience:
+                            self.stop = ('polish' if polish_due and not limit_due and i - last_gain < patience
+                                         else 'time limit' if limit_due else 'converged')
+                            break
             x = self.sample(targets, bias)
             P = self.P[:self.n]
             d2 = ((P - x) ** 2).sum(1)
@@ -975,7 +1004,7 @@ class RRTStarCar(RRTStar):
         if not hasattr(self, '_loop'):
             self._loop = {}
         if k not in self._loop:
-            self._loop[k] = self.loopable_pose(self.P[k], self.H[k])
+            self._loop[k] = self.loopable_pose(self.P[k], self.H[k], self.stop_unknown)
         return self._loop[k]
 
     def loopable_pose(self, p, th, max_unknown=0.25):
