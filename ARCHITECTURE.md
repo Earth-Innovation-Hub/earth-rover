@@ -140,6 +140,53 @@ drops it when it doesn't. Multi-hypothesis or hybrid discrete matching is a rese
 
 The design is the same on the rover and on its twin (section 7).
 
+### Live lidar mapper (December 2026)
+
+On the twin and the real rover with a VLP-16, [`compute/mapping/rover_mapper.py`](compute/mapping/rover_mapper.py)
+runs today: KISS-ICP + GTSAM iSAM2 SE(2) with GPS and map-prior alignment, an occupancy grid, and a new-object
+layer. Object shape ([`compute/mapping/objects3d.py`](compute/mapping/objects3d.py)) takes the points over each
+footprint with height above every scan's own ground, fits a trunk circle under a tall crown, and promotes an
+object from tentative to confirmed once its centre, size and top hold still (Prashar 2026). Categories are
+tree / car / container / barrier / unknown. On the valhalla twin vs planted truth: precision 8/8, class right
+8/8, recall 8/10 within 25 m of the path (a barrier row scores as one object). Trunk radius on planted trees
+is within 3 cm of truth. The camera / unmatched-lens stages above are unchanged and still ahead.
+
+Publishing is split so a keyframe backlog does not silence the map the explorer brakes on: a worker
+integrates keyframes and snapshots the grids; a `map_rate_hz` (default 2 Hz) loop publishes occupancy,
+elevation and the local costmap from that copy (stamp = newest levelled scan once every queued keyframe
+is in, else the last integrated keyframe); buildings, objects, frontiers and markers run on a slower
+`scene_s` / `scene_max_s` loop. OccupancyGrid `data` is packed as `array('b')` (see
+[`scene_outputs.py`](compute/mapping/scene_outputs.py)).
+
+### Frontier explorer and car RRT* (December 2026)
+
+[`compute/mapping/explorer.py`](compute/mapping/explorer.py) picks a frontier of the mapper's grid and plans to
+it with a car-like RRT* ([`compute/mapping/rrt_star.py`](compute/mapping/rrt_star.py)): arc-then-straight edges
+at the rover's turning radius, each checked for clearance and tip-over margin on the elevation map (GPU table
+when CuPy is present).
+- Edges are checked in batches: one numpy pass over all candidate parents of a sample, and over a whole level
+  of a rewired subtree. Parents are the k nearest (k = 2e log n, at most 30), tried in chunks of 8 in cost
+  order, so most samples stop after the first chunk. A rewire must save at least 5 cm.
+- 70% of samples fall in ellipses around rover and targets (1.5 x the straight-line distance), the rest
+  over all free cells.
+- A plan stops once a node is within 6 m of a target and either `rrt_time_s` has passed or 300 samples go by
+  without a new target reached or a 2% drop in the reached targets' total cost; `rrt_time_cap_s` (default
+  2 x `rrt_time_s`) stops it regardless. The log line says which (`converged`, `time limit`, `time cap`).
+- Plans run on a worker thread. Within `preplan_m` (6 m) of the current waypoint the next leg can be planned
+  from that pose ("planned ahead" in the log), but it is only dispatched after confirmed arrival and a
+  recheck on the latest map — no speculative handoff while still driving the previous leg.
+- A frontier whose closest safe stopping node is the rover's own position counts as seen.
+
+Cliff and motion guards ([`nav_safety.py`](compute/mapping/nav_safety.py)): persistent drop-offs from
+elevation (`GroundEvidence`), an optional mesh-boundary raster (`MeshBoundary`), and a braking fan ahead of
+the axle. Dispatch and renewals need fresh pose / map / IMU; the active arc is monitored for track error
+(heading lag alone does not abort a curve). Each lease on `<ns>/explore/lease` carries the checked arc as
+`path: [[n, e], ...]` (~0.25 m) so the twin's ground executor can steer PX4 along it instead of one XY
+target. Tests: [`test_nav_safety.py`](compute/mapping/test_nav_safety.py),
+[`test_rrt_star.py`](compute/mapping/test_rrt_star.py).
+
+On the twin (480 x 480 grid, 12 targets) a plan takes 2.5-4.5 s instead of 10-11 s, at the same path cost.
+
 ### Status (2 December 2026)
 
 - ORB-SLAM3 builds on the rover. The ROS 2 wrapper
@@ -167,11 +214,12 @@ its namespace, so the compute stack (section 8) cannot tell them apart:
 | `stereo/{left,right}/camera_info` | Exact intrinsics | Not published yet |
 | `mavros/imu/data_raw` | 250 Hz, gravity included | 85-100 Hz |
 | `mavros/global_position/raw/fix` | Simulated fix | 5 Hz |
-| `velodyne_points` | 16 beams, ±15°, 1,800 per revolution, 10 Hz | VLP-16, 10 Hz |
+| `velodyne_points` | Puck LITE: 16 beams, ±15°, 1,800 per revolution, 10 Hz, 100 m, range noise σ 1.5 cm | VLP-16, 10 Hz |
 
 Placement and bridging:
 - The cameras sit 1.575 m (62 in) up, level, 0.28 m apart, 0.15 m ahead of the body origin.
-- The VLP-16 sits on the camera bar, centred on the baseline, optical centre at 1.65 m.
+- The lidar, a Velodyne Puck LITE (0.59 kg, 103 x 72 mm), sits on the camera bar, centred on the baseline,
+  optical centre at 1.65 m. It scans like the real rover's VLP-16; the LITE differs in weight only.
 - The model is [`twin/earth_rover.model.sdf`](twin/earth_rover.model.sdf).
 - The camera-to-IMU transform is exact in the twin (IMU at the body origin), so twin runs separate calibration
   faults from algorithm faults.

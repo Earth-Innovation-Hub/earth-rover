@@ -1,10 +1,12 @@
 """RRT* on an occupancy grid, for the explorer.
 
 One tree is grown from the start over the free cells (``free``: the inflated grid, True = drivable).
-Samples are drawn uniformly from free cells, or with probability ``bias`` near one of the targets
-(frontiers, home). Each new node takes the cheapest collision-free parent within the RRT* radius
-r = min(step, gamma * sqrt(log n / n)) and then rewires its neighbours through itself; cost changes
-are pushed down the subtree. Edge cost is length, scaled up by ``unknown_cost`` over unknown cells.
+Samples are drawn with probability ``bias`` near one of the targets (frontiers, home); otherwise mostly
+(FOCUS_SHARE) from the free cells inside an ellipse around the start and each target, the rest from
+all free cells, so the tree grows where the routes are without losing the detours. Each new node takes
+the cheapest collision-free parent within the RRT* radius r = min(step, gamma * sqrt(log n / n)), gamma
+from the area samples are drawn over, and then rewires its neighbours through itself; cost changes are
+pushed down the subtree. Edge cost is length, scaled up by ``unknown_cost`` over unknown cells.
 
 The tree answers "how far to anything": cost_near(xy, radius) is the cheapest node within radius of a
 point, so every frontier is ranked from one tree, and path(node) / shortcut() give the route.
@@ -111,9 +113,34 @@ class RRTStar:
         self.children = [[] for _ in range(max_nodes)]
         self.n = 0
         self.cells = np.argwhere(free)
-        area = len(self.cells) * self.res ** 2
-        self.gamma = 2.0 * math.sqrt(1.5) * math.sqrt(max(area, 1.0) / math.pi)
+        self.focus_cells = None
+        self.set_gamma(len(self.cells))
         self.checks = 0
+
+    FOCUS_SHARE = 0.7                 # of the samples not drawn at a target
+    FOCUS_STRETCH = 1.5               # ellipse: |x - start| + |x - target| <= stretch |start - target| + 2 pad
+
+    def set_gamma(self, n_cells):
+        area = n_cells * self.res ** 2
+        self.gamma = 2.0 * math.sqrt(1.5) * math.sqrt(max(area, 1.0) / math.pi)
+
+    def set_focus(self, start, targets, pad=None):
+        """Restrict most samples to the union of ellipses with foci at the start and each target."""
+        self.focus_cells = None
+        if targets is None or not len(targets) or not len(self.cells):
+            self.set_gamma(len(self.cells))
+            return
+        pad = 2.0 * self.step if pad is None else pad
+        x = self.org[0] + (self.cells[:, 1] + 0.5) * self.res
+        y = self.org[1] + (self.cells[:, 0] + 0.5) * self.res
+        d0 = np.hypot(x - start[0], y - start[1])
+        keep = np.zeros(len(self.cells), bool)
+        for t in np.asarray(targets, float).reshape(-1, 2):
+            L = math.dist(start, t)
+            keep |= d0 + np.hypot(x - t[0], y - t[1]) <= self.FOCUS_STRETCH * L + 2.0 * pad
+        if keep.any() and not keep.all():
+            self.focus_cells = self.cells[keep]
+        self.set_gamma(int(keep.sum()) if keep.any() else len(self.cells))
 
     # ---------------- geometry
     def ij(self, xy):
@@ -164,7 +191,8 @@ class RRTStar:
         if targets is not None and len(targets) and self.rng.random() < bias:
             t = targets[self.rng.integers(len(targets))]
             return np.asarray(t, float) + self.rng.normal(0.0, 1.5, 2)
-        i, j = self.cells[self.rng.integers(len(self.cells))]
+        cells = self.focus_cells if self.focus_cells is not None and self.rng.random() < self.FOCUS_SHARE else self.cells
+        i, j = cells[self.rng.integers(len(cells))]
         return np.array([self.org[0] + (j + self.rng.random()) * self.res, self.org[1] + (i + self.rng.random()) * self.res])
 
     def grow(self, start, targets=None, samples=2500, bias=0.15):
@@ -172,6 +200,7 @@ class RRTStar:
         self.add(np.asarray(start, float), -1, 0.0)
         if not len(self.cells):
             return self
+        self.set_focus(start, targets)
         for _ in range(samples):
             if self.n >= len(self.P):
                 break
@@ -322,6 +351,48 @@ def cs_poses(p, th, cs, R, ds):
     return np.array(out)
 
 
+def cs_paths(p, th, q, R):
+    """cs_path for m (pose, point) pairs (p m x 2, th m, q m x 2): arrays (length, final heading, side,
+    arc, straight), length inf where cs_path is None."""
+    best = [np.full(len(q), np.inf)] + [np.zeros(len(q)) for _ in range(4)]
+    for s in (1.0, -1.0):
+        cx, cy = p[:, 0] - s * R * np.sin(th), p[:, 1] + s * R * np.cos(th)
+        dx, dy = q[:, 0] - cx, q[:, 1] - cy
+        d = np.hypot(dx, dy)
+        gam = np.arccos(np.minimum(1.0, R / np.maximum(d, 1e-12)))
+        beta, beta0 = np.arctan2(dy, dx) - s * gam, th - s * math.pi / 2
+        arc = ((beta - beta0) if s > 0 else (beta0 - beta)) % (2 * math.pi)
+        arc = np.where(arc > 2 * math.pi - 1e-6, 0.0, arc)
+        straight = np.sqrt(np.maximum(d * d - R * R, 0.0))
+        L = np.where(d >= R - 1e-9, R * arc + straight, np.inf)
+        b = L < best[0]
+        for k, v in enumerate((L, wrap(th + s * arc), np.full(len(q), s), arc, straight)):
+            best[k] = np.where(b, v, best[k])
+    return tuple(best)
+
+
+def cs_poses_batch(p, th, hf, s, arc, straight, R, ds):
+    """cs_poses for m paths at once: (poses m x N x 3, n) with path k's n[k] poses first and the rest
+    repeating its last pose."""
+    n_arc = np.ceil(R * arc / ds).astype(np.int64)
+    n_st = np.ceil(straight / ds).astype(np.int64)
+    n = n_arc + 1 + n_st
+    k = np.arange(int(n.max()))[None, :]
+    na, s2 = n_arc[:, None], s[:, None]
+    u = arc[:, None] * np.minimum(k, na) / np.maximum(na, 1)
+    cx, cy = p[:, 0] - s * R * np.sin(th), p[:, 1] + s * R * np.cos(th)
+    beta0 = th - s * math.pi / 2
+    b = beta0[:, None] + s2 * u
+    x0, y0 = cx + R * np.cos(beta0 + s * arc), cy + R * np.sin(beta0 + s * arc)
+    v = straight[:, None] * np.clip(k - na, 0, None) / np.maximum(n_st, 1)[:, None]
+    v = np.minimum(v, straight[:, None])
+    arcs = k <= na
+    x = np.where(arcs, cx[:, None] + R * np.cos(b), x0[:, None] + v * np.cos(hf)[:, None])
+    y = np.where(arcs, cy[:, None] + R * np.sin(b), y0[:, None] + v * np.sin(hf)[:, None])
+    h = np.where(arcs, th[:, None] + s2 * u, hf[:, None])
+    return np.stack([x, y, h], axis=2), n
+
+
 class Terrain:
     """Static stability of a wheeled rover standing on an elevation map.
 
@@ -336,8 +407,9 @@ class Terrain:
     driving the pose's curvature at ``speed``: atan(d / h) on flat ground, less any slope or turn toward
     the edge. A pose is a hazard when the smallest margin is under ``margin_min``, the pitch over
     ``pitch_max`` (traction), or the ground under the belly (``belly``: x positions along the centre line,
-    clearance ``belly_z``) comes within 0.1 m of it. Poses with a contact on unknown ground pass; the
-    planner charges for unknown cells already.
+    clearance ``belly_z``) comes within 0.1 m of it. Poses with a contact on unknown ground pass, at
+    ``unknown_risk``: unseen ground is where a mound's far side or a rock hides, so it must not be the
+    cheapest way across.
 
     evaluate() returns (ok, risk) per pose; risk runs 0 at the flat-ground margin to 1 at margin_min.
     precompute() fills a margin table over (curvature, heading, cell) on the GPU (CuPy) once per plan;
@@ -347,9 +419,14 @@ class Terrain:
     G = 9.81
 
     def __init__(self, elev, org, res, contacts, cog, belly=(), belly_z=1e9, speed=1.0,
-                 margin_min=math.radians(15), pitch_max=math.radians(20), stride=2, escape_min=None):
+                 margin_min=math.radians(15), pitch_max=math.radians(20), stride=2, escape_min=None,
+                 unknown_risk=0.0, escape_hazard_m=1.0, void=None):
         self.E, self.org, self.res = np.asarray(elev, float), (float(org[0]), float(org[1])), float(res)
+        # cells the lidar should have seen ground in and did not: past a cliff's lip, or off the end of the world.
+        # A pose with a contact or its centre on one fails like a pitch hazard.
+        self.void = None if void is None or not np.any(void) else np.asarray(void, bool)
         self.escape_min = None if escape_min is None else float(escape_min)
+        self.unknown_risk, self.escape_hazard_m = float(unknown_risk), float(escape_hazard_m)
         self.contacts = np.asarray(contacts, float)
         self.cog = np.asarray(cog, float)
         self.belly, self.belly_z = np.asarray(belly, float), float(belly_z)
@@ -375,6 +452,24 @@ class Terrain:
         i, j = xp.clip(i0, 0, H - 2), xp.clip(j0, 0, W - 2)
         z = (E[i, j] * (1 - wx) + E[i, j + 1] * wx) * (1 - wy) + (E[i + 1, j] * (1 - wx) + E[i + 1, j + 1] * wx) * wy
         return xp.where(ok, z, z.dtype.type(np.nan))
+
+    def unknown_frac(self, poses):
+        """Share of poses with a contact on unknown ground (or off the map)."""
+        if not len(poses):
+            return 0.0
+        return float((~np.isfinite(self.height(*self.world_contacts(poses))).all(1)).mean())
+
+    def in_void(self, poses):
+        """Per pose: the centre or a contact on a void cell."""
+        if self.void is None or not len(poses):
+            return np.zeros(len(poses), bool)
+        cx, cy = self.world_contacts(poses)
+        x, y = np.c_[poses[:, 0], cx], np.c_[poses[:, 1], cy]
+        i = np.floor((y - self.org[1]) / self.res).astype(np.int64)
+        j = np.floor((x - self.org[0]) / self.res).astype(np.int64)
+        H, W = self.void.shape
+        ok = (i >= 0) & (j >= 0) & (i < H) & (j < W)
+        return (~ok | self.void[np.clip(i, 0, H - 1), np.clip(j, 0, W - 1)]).any(1)
 
     def world_contacts(self, poses):
         xp = _xp(poses)
@@ -482,7 +577,8 @@ class Terrain:
         """(ok, risk) per pose. The first escape_n poses need only keep the margin the rover starts
         with (``start``: its margin now, less 3 deg), so a rover already on a slope can drive off it;
         with ``escape_min`` they need no more than that either (the map is least reliable right around
-        the rover, where the lidar does not see the ground)."""
+        the rover, where the lidar does not see the ground). Pitch and belly hazards are excused only
+        within escape_hazard_m of the first pose, where the rover already stands."""
         n = len(poses)
         ok, risk = np.ones(n, bool), np.zeros(n)
         if n == 0:
@@ -506,10 +602,68 @@ class Terrain:
         if esc.any():
             mmin[esc] = min(self.margin_min, start - math.radians(3),
                             self.margin_min if self.escape_min is None else self.escape_min)
-        good = ~known | (m >= mmin) | (esc & np.isneginf(m))
+        s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(poses[:, :2], axis=0).T))][sel]
+        near = esc & (s <= self.escape_hazard_m)
+        good = ~known | (m >= mmin) | (near & np.isneginf(m))
         r = np.where(known, np.clip((self.margin_flat - np.nan_to_num(m, neginf=-10.0)) /
-                                    (self.margin_flat - self.margin_min), 0.0, 1.0), 0.0)
+                                    (self.margin_flat - self.margin_min), 0.0, 1.0), self.unknown_risk)
         ok[sel], risk[sel] = good, r
+        # A drop-off is not a marginal slope. Check each sample, even on the
+        # strided CPU path, and never waive it on an edge leaving the root.
+        v = self.in_void(poses)
+        ok[v], risk[v] = False, 1.0
+        return ok, risk
+
+    def evaluate_edges(self, poses, n, escape_n, start=None):
+        """evaluate() for m pose sequences at once (poses m x N x 3, sequence k = its first n[k] poses,
+        escape_n per sequence): (all stable, mean risk) per sequence, poses skipped by stride counting 0
+        as evaluate() leaves them."""
+        m, N = poses.shape[:2]
+        k = np.arange(N)[None, :]
+        valid = k < n[:, None]
+        dh = (np.diff(poses[:, :, 2], axis=1) + math.pi) % (2 * math.pi) - math.pi
+        kap = np.zeros((m, N))
+        if N > 1:
+            kap[:, :-1] = dh / np.maximum(np.hypot(*np.moveaxis(np.diff(poses[:, :, :2], axis=1), 2, 0)), 1e-6)
+            last = np.flatnonzero(n >= 2)
+            kap[last, n[last] - 1] = kap[last, n[last] - 2]
+        kap[n < 2] = 0.0
+        if self.table is not None:
+            sel = valid
+        else:
+            sel = valid & ((k % self.stride == 0) | (k == n[:, None] - 1))
+        e, idx = np.nonzero(sel)
+        p, kp = poses[e, idx], kap[e, idx]
+        if self.table is not None:
+            mm = self.lookup(p, kp)
+        else:
+            z = self.height(*self.world_contacts(p))
+            known = np.isfinite(z).all(1)
+            mm = np.full(len(p), np.nan)
+            if known.any():
+                mk, pitch, _, gap = self.attitude(p[known], kp[known], z[known])
+                mm[known] = self.hazard_margin(mk, pitch, gap)
+        known = np.isfinite(mm) | np.isneginf(mm)
+        mmin = np.full(len(p), self.margin_min)
+        esc = idx < np.asarray(escape_n)[e] if start is not None else np.zeros(len(p), bool)
+        if esc.any():
+            mmin[esc] = min(self.margin_min, start - math.radians(3),
+                            self.margin_min if self.escape_min is None else self.escape_min)
+        s = np.concatenate([np.zeros((m, 1)), np.cumsum(np.hypot(*np.moveaxis(np.diff(poses[:, :, :2], axis=1), 2, 0)), axis=1)],
+                           axis=1)[e, idx] if N > 1 else np.zeros(len(p))
+        near = esc & (s <= self.escape_hazard_m)
+        good = ~known | (mm >= mmin) | (near & np.isneginf(mm))
+        r = np.where(known, np.clip((self.margin_flat - np.nan_to_num(mm, neginf=-10.0)) /
+                                    (self.margin_flat - self.margin_min), 0.0, 1.0), self.unknown_risk)
+        ok = np.bincount(e[~good], minlength=m) == 0
+        risks = np.zeros((m, N))
+        risks[e, idx] = r
+        if self.void is not None:
+            row, col = np.nonzero(valid)
+            v = self.in_void(poses[row, col])
+            ok[row[v]] = False
+            risks[row[v], col[v]] = 1.
+        risk = risks.sum(1) / np.maximum(n, 1)
         return ok, risk
 
     def margin_at(self, pose):
@@ -522,8 +676,11 @@ class Terrain:
 
     def margin_for_up(self, up):
         """Margin (rad) standing still with the body's up vector ``up`` (body frame, e.g. the accelerometer's
-        specific force at rest): the contacts on the plane normal to it."""
+        specific force at rest): the contacts on the plane normal to it. A body on its side or upside
+        down (up within 78 deg of horizontal or below) has already tipped: -90 deg."""
         u = np.asarray(up, float) / np.linalg.norm(up)
+        if u[2] < 0.2:
+            return -math.pi / 2
         z = -(u[0] * self.contacts[:, 0] + u[1] * self.contacts[:, 1]) / u[2]
         return float(self.attitude(np.zeros((1, 3)), np.zeros(1), z[None, :])[0][0])
 
@@ -589,7 +746,7 @@ class RRTStarCar(RRTStar):
         need = np.full(c.shape, self.fp.r)
         if escape > 0:
             need[:int(escape / self.ds) + 1] = max(min(self.fp.r, float(c[0].min())) - 0.25, 0.0)
-        return bool((c >= need).all())
+        return bool(((c > 0) & (c >= need)).all())
 
     def car_edge(self, p, th, q, escape=0.0):
         """(cost, final heading, poses) of the forward path from pose (p, th) to q, or (inf, None, None).
@@ -609,27 +766,107 @@ class RRTStarCar(RRTStar):
         frac = float(self.unknown[i, j].mean())
         return cs[0] * (1.0 + (self.unknown_cost - 1.0) * frac + self.terrain_cost * risk), cs[1], poses
 
+    def car_edges(self, p, th, q, escape=0.0):
+        """car_edge for m edges at once, without the poses: (cost, final heading) arrays, (inf, nan) where
+        blocked. p (x 2), th, q (x 2) and escape broadcast to m edges."""
+        p, q = np.asarray(p, float).reshape(-1, 2), np.asarray(q, float).reshape(-1, 2)
+        m = max(len(p), len(q), np.size(th))
+        p, q = np.broadcast_to(p, (m, 2)), np.broadcast_to(q, (m, 2))
+        th = np.broadcast_to(np.asarray(th, float).reshape(-1), (m,))
+        escape = np.broadcast_to(np.asarray(escape, float).reshape(-1), (m,))
+        self.checks += m
+        cost, head = np.full(m, np.inf), np.full(m, np.nan)
+        L, hf, s, arc, st = cs_paths(p, th, q, self.R)
+        e = np.flatnonzero(np.isfinite(L))
+        if not len(e):
+            return cost, head
+        poses, n = cs_poses_batch(p[e], th[e], hf[e], s[e], arc[e], st[e], self.R, self.ds)
+        N = poses.shape[1]
+        valid = np.arange(N)[None, :] < n[:, None]
+        n_esc = np.where(escape[e] > 0, (escape[e] / self.ds).astype(np.int64) + 1, 0)
+        # footprint
+        off = self.fp.offsets[None, None, :]
+        cx = poses[:, :, 0:1] + np.cos(poses[:, :, 2:3]) * off
+        cy = poses[:, :, 1:2] + np.sin(poses[:, :, 2:3]) * off
+        i = np.floor((cy - self.org[1]) / self.res).astype(np.int64)
+        j = np.floor((cx - self.org[0]) / self.res).astype(np.int64)
+        H, W = self.C.shape
+        inside = ((i >= 0) & (j >= 0) & (i < H) & (j < W)).all(2) | ~valid
+        c = self.C[np.clip(i, 0, H - 1), np.clip(j, 0, W - 1)]
+        esc_need = np.maximum(np.minimum(self.fp.r, c[:, 0, :].min(1)) - 0.25, 0.0)
+        need = np.where(np.arange(N)[None, :] < n_esc[:, None], esc_need[:, None], self.fp.r)
+        ok = inside.all(1) & (((c > 0) & (c >= need[:, :, None])).all(2) | ~valid).all(1)
+        risk = np.zeros(len(e))
+        if self.terrain is not None and ok.any():
+            g = np.flatnonzero(ok)
+            st_ok, st_risk = self.terrain.evaluate_edges(poses[g], n[g], n_esc[g], self.start_margin)
+            ok[g] &= st_ok
+            risk[g] = st_risk
+        # unknown fraction along each edge
+        ii = np.clip(np.floor((poses[:, :, 1] - self.org[1]) / self.res).astype(np.int64), 0, H - 1)
+        jj = np.clip(np.floor((poses[:, :, 0] - self.org[0]) / self.res).astype(np.int64), 0, W - 1)
+        frac = (self.unknown[ii, jj] & valid).sum(1) / n
+        good = e[ok]
+        cost[good] = L[good] * (1.0 + (self.unknown_cost - 1.0) * frac[ok] + self.terrain_cost * risk[ok])
+        head[good] = hf[good]
+        return cost, head
+
+    CHUNK = 8                         # parent candidates checked per car_edges call
+    MIN_GAIN = 0.05                   # m: a rewire saving less is not worth redoing the subtree
+
+    def radius(self):
+        return min(2.0 * self.step, max(self.gamma * math.sqrt(math.log(self.n + 1) / (self.n + 1)), self.step))
+
+    def k_nearest(self, k_max):
+        """Parent candidates per new node: k-nearest RRT*'s 2e log n, at most k_max."""
+        return min(k_max, int(math.ceil(2.0 * math.e * math.log(self.n + 1))))
+
+    def goal_costs(self, goals, reach):
+        """Per target, the cheapest cost of reaching within reach of it (inf where none)."""
+        P = self.P[:self.n]
+        d = np.sqrt(((P[:, None, :] - goals[None]) ** 2).sum(2))
+        return np.where(d <= reach, self.cost[:self.n, None] + d, np.inf).min(0)
+
     def grow(self, start, heading=0.0, targets=None, samples=2500, bias=0.15, start_skip=0.3, start_margin=None,
-             time_limit=0.0, reach=6.0):
+             time_limit=0.0, reach=6.0, time_cap=None, patience=300, k_max=30):
         """Grow from pose (start, heading). start_skip: the escape distance (clear_at) on edges from the root.
         start_margin: the rover's tip-over margin now if measured (rad); otherwise read off the map.
-        time_limit (s, 0 = none): stop sampling once past it, but only when some node is within reach of a
-        target, so a short limit never makes a reachable goal look unreachable."""
+        time_limit (s, 0 = none): once some node is within reach of a target, stop at time_limit or as soon
+        as patience samples pass without a target being reached for the first time or the reached ones
+        getting 2% cheaper in total.
+        time_cap (s; default 2 x time_limit, 0 = none): stop regardless. self.stop says why it stopped."""
         t0 = time.time()
         goals = None if targets is None or not len(targets) else np.asarray(targets, float).reshape(-1, 2)
+        time_cap = 2.0 * time_limit if time_cap is None else float(time_cap)
         k0 = self.add(np.asarray(start, float), -1, 0.0)
         self.H[k0] = heading
+        self.stop = 'samples'
+        self.rejected, self.n_rejected = [], {'occupied': 0, 'no edge': 0}
         if self.terrain is not None:
             m = start_margin if start_margin is not None else self.terrain.margin_at((start[0], start[1], heading))
             self.start_margin = m if m is not None else self.terrain.margin_min
         if not len(self.cells):
             return self
+        self.set_focus(start, goals)
+        best_g = None if goals is None else np.full(len(goals), np.inf)
+        last_gain = 0
         for i in range(samples):
             if self.n >= len(self.P):
+                self.stop = 'nodes'
                 break
-            if time_limit > 0 and goals is not None and i % 50 == 49 and time.time() - t0 > time_limit:
-                if (((self.P[:self.n, None, :] - goals[None]) ** 2).sum(2) <= reach * reach).any():
+            if goals is not None and i % 25 == 24 and (time_limit > 0 or time_cap > 0):
+                el = time.time() - t0
+                if time_cap > 0 and el > time_cap:
+                    self.stop = 'time cap'
                     break
+                if time_limit > 0:
+                    g = self.goal_costs(goals, reach)
+                    fin = np.isfinite(best_g)
+                    if (np.isfinite(g) & ~fin).any() or g[fin].sum() < 0.98 * best_g[fin].sum() - 0.25:
+                        best_g, last_gain = g, i
+                    if np.isfinite(g).any() and (el > time_limit or i - last_gain >= patience):
+                        self.stop = 'time limit' if el > time_limit else 'converged'
+                        break
             x = self.sample(targets, bias)
             P = self.P[:self.n]
             d2 = ((P - x) ** 2).sum(1)
@@ -639,50 +876,80 @@ class RRTStarCar(RRTStar):
                 continue
             new = P[near] + (x - P[near]) * min(1.0, self.step / d)
             if not self.is_free(new):
+                self.reject(new, 'occupied')
                 continue
-            r = min(2.0 * self.step, max(self.gamma * math.sqrt(math.log(self.n + 1) / (self.n + 1)), self.step))
+            r = self.radius()
             dn2 = ((P - new) ** 2).sum(1)
             nbrs = np.flatnonzero(dn2 <= r * r)
             if near not in nbrs:
                 nbrs = np.append(nbrs, near)
+            dn = np.sqrt(dn2[nbrs])
+            lower = self.cost[nbrs] + dn
+            order = np.argsort(lower)[:self.k_nearest(k_max)]
             best, best_c, best_h = -1, math.inf, 0.0
-            for q in nbrs[np.argsort(self.cost[nbrs] + np.sqrt(dn2[nbrs]))]:
-                if self.cost[q] + math.sqrt(dn2[q]) >= best_c:
+            for a in range(0, len(order), self.CHUNK):    # cheapest lower bounds first, a chunk at a time
+                if lower[order[a]] >= best_c:
                     break
-                c, h, _ = self.car_edge(self.P[q], self.H[q], new, start_skip if q == 0 else 0.0)
-                if self.cost[q] + c < best_c:
-                    best, best_c, best_h = int(q), self.cost[q] + c, h
+                cand = nbrs[order[a:a + self.CHUNK]]
+                c, h = self.car_edges(self.P[cand], self.H[cand], new, np.where(cand == 0, start_skip, 0.0))
+                tot = self.cost[cand] + c
+                b = int(np.argmin(tot))
+                if tot[b] < best_c:
+                    best, best_c, best_h = int(cand[b]), float(tot[b]), float(h[b])
             if best < 0:
+                self.reject(new, 'no edge')
                 continue
             k = self.add(new, best, best_c)
             self.H[k] = best_h
-            for q in nbrs:
-                if q == best or q == 0 or best_c + math.sqrt(dn2[q]) >= self.cost[q]:
-                    continue
-                c, h, _ = self.car_edge(new, best_h, self.P[q])
-                if best_c + c < self.cost[q] - 1e-9:
-                    upd = self.resubtree(int(q), best_c + c, h)
+            rw = nbrs[(nbrs != best) & (nbrs != 0) & (best_c + dn < self.cost[nbrs] - self.MIN_GAIN)]
+            if not len(rw):
+                continue
+            c, h = self.car_edges(new, best_h, self.P[rw])
+            for q, cq, hq in zip(rw.tolist(), c.tolist(), h.tolist()):
+                if math.isfinite(cq) and best_c + cq < self.cost[q] - self.MIN_GAIN:
+                    upd = self.resubtree(q, best_c + cq, hq)
                     if upd is not None:
-                        self.reparent(int(q), k, best_c + c)
+                        self.reparent(q, k, best_c + cq)
                         for u, (cu, hu) in upd.items():
                             self.cost[u], self.H[u] = cu, hu
         return self
 
+    MAX_REJECTED = 600
+
+    def reject(self, p, why):
+        """Count a sample that did not join the tree, and keep where it was (the first MAX_REJECTED)."""
+        self.n_rejected[why] += 1
+        if len(self.rejected) < self.MAX_REJECTED:
+            self.rejected.append((float(p[0]), float(p[1]), why))
+
+    def subtree_size(self, q, cap):
+        """Nodes in q's subtree, counting stops past cap."""
+        n, stack = 0, [q]
+        while stack and n <= cap:
+            n += 1
+            stack.extend(self.children[stack.pop()])
+        return n
+
     def resubtree(self, q, c_q, h_q):
         """New (cost, heading) for q's subtree if q were reached with cost c_q and heading h_q, or None
-        if any edge below it would collide, any node would get dearer, or the subtree is too big to redo."""
-        upd, stack = {q: (c_q, h_q)}, [q]
-        while stack:
-            u = stack.pop()
-            cu, hu = upd[u]
-            for v in self.children[u]:
-                if len(upd) > self.max_subtree:
-                    return None
-                c, h, _ = self.car_edge(self.P[u], hu, self.P[v])
-                if not math.isfinite(c) or cu + c > self.cost[v] + 1e-9:
-                    return None
-                upd[v] = (cu + c, h)
-                stack.append(v)
+        if any edge below it would collide, any node would get dearer, or the subtree is too big to redo.
+        Edges are checked a level at a time."""
+        if self.subtree_size(q, self.max_subtree) > self.max_subtree:
+            return None
+        upd, level = {q: (c_q, h_q)}, [q]
+        while level:
+            U = [u for u in level for _ in self.children[u]]
+            V = [v for u in level for v in self.children[u]]
+            if not V:
+                break
+            cu = np.array([upd[u][0] for u in U])
+            c, h = self.car_edges(self.P[U], np.array([upd[u][1] for u in U]), self.P[V])
+            cv = cu + c
+            if not np.isfinite(cv).all() or (cv > self.cost[V] + 1e-9).any():
+                return None
+            for v, a, b in zip(V, cv.tolist(), h.tolist()):
+                upd[v] = (a, b)
+            level = V
         return upd
 
     def connect(self, xy, radius):
@@ -702,22 +969,24 @@ class RRTStarCar(RRTStar):
     def loopable(self, k):
         """True if from node k the body can drive a full turning circle (left or right) in the clear.
         Without reverse that is what makes a pose safe to stop at: the rover can always turn round and
-        leave, where a dead end narrower than the circle would trap it."""
+        leave, where a dead end narrower than the circle would trap it. The circle must also lie mostly on
+        ground the map has seen: unseen ground at a stop is often the far side of a drop-off, which counts as
+        one (Terrain.void) only once the rover has come close enough to have seen it."""
         if not hasattr(self, '_loop'):
             self._loop = {}
         if k not in self._loop:
-            p, th = self.P[k], self.H[k]
-            u = np.linspace(0.0, 2 * math.pi, int(2 * math.pi * self.R / self.ds) + 1)
-            ok = False
-            for s in (1.0, -1.0):
-                c = (p[0] - s * self.R * math.sin(th), p[1] + s * self.R * math.cos(th))
-                b = th - s * math.pi / 2 + s * u
-                poses = np.stack([c[0] + self.R * np.cos(b), c[1] + self.R * np.sin(b), th + s * u], axis=1)
-                if self.clear_at(poses):
-                    ok = True
-                    break
-            self._loop[k] = ok
+            self._loop[k] = self.loopable_pose(self.P[k], self.H[k])
         return self._loop[k]
+
+    def loopable_pose(self, p, th, max_unknown=0.25):
+        u = np.linspace(0.0, 2 * math.pi, math.ceil(2 * math.pi * self.R / self.ds) + 1)
+        for s in (1.0, -1.0):
+            c = (p[0] - s * self.R * math.sin(th), p[1] + s * self.R * math.cos(th))
+            b = th - s * math.pi / 2 + s * u
+            poses = np.stack([c[0] + self.R * np.cos(b), c[1] + self.R * np.sin(b), th + s * u], axis=1)
+            if self.clear_at(poses) and (self.terrain is None or self.terrain.unknown_frac(poses) <= max_unknown):
+                return True
+        return False
 
     def cost_near_safe(self, xy, radius):
         """cost_near restricted to loopable nodes."""

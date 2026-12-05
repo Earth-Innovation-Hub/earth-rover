@@ -31,3 +31,25 @@ docker build --build-arg JOBS=4 -t rover-compute:dev compute/
 
 `gs3_wide_*.yaml` hold the left lens calibration, halved for 1024 x 768. The camera-to-IMU transform in the
 inertial file is hand-estimated, not calibrated.
+
+## Live lidar mapping and exploration (`mapping/`)
+
+Image `rover-compute:mapping` (see `Dockerfile.mapping`) runs the lidar SLAM stack used on the twins and
+on the real rover with a VLP-16. Sources live under [`mapping/`](mapping/):
+
+| Module | Role |
+|---|---|
+| `rover_mapper.py` | KISS-ICP + GTSAM iSAM2; occupancy, elevation; ground maps at `map_rate_hz`; scene (objects/frontiers) on a slower loop |
+| `explorer.py` | Frontier RRT* (car model); cliff/motion guards; leases carry the checked `path` for PX4 path-follow |
+| `rrt_star.py` | Forward-only Ackermann RRT* with terrain tip-over checks |
+| `nav_safety.py` | Drop-off evidence, mesh boundary, braking fan |
+| `objects3d.py` / `scene_outputs.py` | Object shape from the cloud; OccupancyGrid / markers / save |
+
+```bash
+# in the mapping container (or with PYTHONPATH=/mapping and ROS sourced)
+python3 -m pytest -q mapping/test_nav_safety.py mapping/test_rrt_star.py \
+  -k 'not test_cannot_turn_round_in_a_narrow_dead_end'
+```
+
+Design notes: [ARCHITECTURE.md](../ARCHITECTURE.md) §6 (live lidar mapper and frontier explorer). Twin
+deploy and the Badger lease/path executor live in the lab infra repo under `twins/badger-compute/`.

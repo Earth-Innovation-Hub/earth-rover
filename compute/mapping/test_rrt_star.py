@@ -1,5 +1,6 @@
 """python3 -m unittest test_rrt_star (from compute/mapping)."""
 import math
+import time
 import unittest
 
 import numpy as np
@@ -108,7 +109,8 @@ class RRTStarCarTests(unittest.TestCase):
     def test_cannot_turn_round_in_a_narrow_dead_end(self):
         free = np.zeros((40, 120), bool)                      # 20 x 60 m
         free[14:26, 2:118] = True                             # 6 m wide lane, closed both ends
-        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=5).grow((20, 10), 0.0, targets=[(10, 10)], samples=2500)
+        # (45, 10) is a target too: samples concentrate around the targets
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=5).grow((20, 10), 0.0, targets=[(10, 10), (45, 10)], samples=2500)
         self.assertFalse(math.isfinite(t.connect((10, 10), 1.0)[0]))   # behind the rover: needs a U-turn
         self.assertTrue(math.isfinite(t.connect((45, 10), 2.0)[0]))
         self.check_tree(t)
@@ -152,6 +154,71 @@ class RRTStarCarTests(unittest.TestCase):
         dense = t.densify(poses)
         self.assertTrue(t.clear_at(dense, 0.3))
 
+    def edge_cases(self, t, n=300, seed=0):
+        rng = np.random.default_rng(seed)
+        p = rng.uniform(2, 28, (n, 2))
+        th = rng.uniform(-math.pi, math.pi, n)
+        q = p + rng.normal(0, 5, (n, 2))
+        esc = np.where(rng.random(n) < 0.3, 2.0, 0.0)
+        return p, th, q, esc
+
+    def assert_batch_matches(self, t, p, th, q, esc):
+        c, h = t.car_edges(p, th, q, esc)
+        for k in range(len(q)):
+            c1, h1, _ = t.car_edge(p[k], th[k], q[k], esc[k])
+            self.assertEqual(math.isfinite(c1), math.isfinite(c[k]), k)
+            if math.isfinite(c1):
+                self.assertAlmostEqual(c1, c[k], places=9)
+                self.assertAlmostEqual(wrap(h1 - h[k]), 0.0, places=9)
+
+    def test_batched_edges_match_one_at_a_time(self):
+        free = np.ones((60, 60), bool)
+        free[20:26, 10:40] = False                            # a block in the middle
+        unknown = np.zeros_like(free)
+        unknown[:, 30:] = True
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, unknown=unknown, ds=0.25)
+        self.assert_batch_matches(t, *self.edge_cases(t))
+
+    def test_batched_edges_match_on_terrain(self):
+        n = 120
+        yy, xx = np.mgrid[0:n, 0:n]
+        e = plane(n, n, sx=math.radians(8)) + np.clip(0.42 * (1 - np.hypot((xx + 0.5) * RT - 12, (yy + 0.5) * RT - 15) / 0.9), 0, None)
+        e[:10, :10] = np.nan
+        free = np.ones((n, n), bool)
+        free[[0, -1], :] = free[:, [0, -1]] = False
+        for table in (False, True):
+            ter = Terrain(e, (0, 0), RT, **TRIKE)
+            if table and not ter.precompute((-1 / R, 0.0, 1 / R)):
+                continue
+            t = RRTStarCar(distance_transform_edt(free) * RT, (0, 0), RT, EARTH_ROVER, R, terrain=ter, ds=0.25)
+            t.start_margin = math.radians(18)
+            self.assert_batch_matches(t, *self.edge_cases(t, seed=1))
+
+    def test_time_limit_stops_once_targets_stop_improving(self):
+        free = np.ones((160, 160), bool)                      # 80 x 80 m open
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=8, max_nodes=20001)
+        t.grow((10, 10), 0.0, targets=[(20, 10)], samples=20000, time_limit=60.0, patience=200)
+        self.assertEqual(t.stop, 'converged')
+        self.assertLess(t.n, 2000)
+        self.assertTrue(math.isfinite(t.connect((20, 10), 4.0)[0]))
+        self.check_tree(t)
+
+    def test_time_cap_stops_without_a_target_in_reach(self):
+        free = wall_with_door()
+        free[60:68, 40:42] = False                            # no door
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=9, max_nodes=50001)
+        t0 = time.time()
+        t.grow((5, 5), 0.0, targets=[(35, 5)], samples=50000, time_limit=0.5, time_cap=1.0)
+        self.assertEqual(t.stop, 'time cap')
+        self.assertLess(time.time() - t0, 3.0)
+
+    def test_samples_stay_near_the_route(self):
+        free = np.ones((200, 200), bool)                      # 100 x 100 m
+        t = RRTStarCar(clearance(free), (0, 0), RES, EARTH_ROVER, R, seed=10)
+        t.grow((10, 10), 0.0, targets=[(25, 10)], samples=800)
+        far = np.hypot(t.P[:t.n, 0] - 17.5, t.P[:t.n, 1] - 10) > 40
+        self.assertLess(far.mean(), 0.25)                     # uniform over the square would put most there
+
 
 # the Earth Rover trike about its rear axle: nose wheel 1.30 m ahead, outer rear wheels 0.47 m out,
 # CoG 0.48 m ahead of the axle and 0.45 m up, spine 0.53 m above the ground
@@ -168,6 +235,28 @@ def plane(nx, ny, sx=0.0, sy=0.0):
 
 
 class TerrainTests(unittest.TestCase):
+    def test_no_way_over_a_cliff_lip(self):
+        # a plateau that ends at x = 15 m: past the lip the lidar sees nothing, and void marks it
+        n = 160
+        e = plane(n, n)
+        e[:, 60:] = np.nan
+        void = np.zeros((n, n), bool)
+        void[:, 60:100] = True
+        free = np.ones((n, n), bool)
+        free[[0, -1], :] = free[:, [0, -1]] = False
+        for v in (None, void):
+            ter = Terrain(e, (0, 0), RT, **TRIKE, void=v)
+            t = RRTStarCar(distance_transform_edt(free) * RT, (0, 0), RT, EARTH_ROVER, R, terrain=ter, ds=0.25, seed=3)
+            t.grow((5, 20), 0.0, targets=[(22, 20)], samples=1500)
+            reached = math.isfinite(t.connect((22, 20), 3.0)[0])
+            if v is None:
+                self.assertTrue(reached)                      # unseen ground alone does not stop the planner
+            else:
+                self.assertFalse(reached)
+                self.assertTrue((t.P[:t.n, 0] < 15.0 + 1.0).all())
+        ok = [bool(ter.evaluate(np.array([[x, 20.0, 0.0]]))[0][0]) for x in (10.0, 14.5, 16.0)]
+        self.assertEqual(ok, [True, False, False])           # the nose wheel over the lip already fails
+
     def margin(self, elev, pose, kappa=0.0):
         t = Terrain(elev, (0, 0), RT, **TRIKE)
         p = np.array([pose], float)

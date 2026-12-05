@@ -39,7 +39,7 @@
         <material><ambient>0.05 0.10 0.22 1</ambient><diffuse>0.08 0.16 0.40 1</diffuse></material>
       </visual>
       <!-- Sensor rig: camera axes 1.575 m (62 in) above the ground, 0.28 m baseline,
-           VLP-16 on the bar at the centre of the baseline (optical centre 1.65 m). -->
+           Puck LITE on the bar at the centre of the baseline (optical centre 1.65 m). -->
       <visual name="mast">
         <pose>-0.18 0 1.0875 0 0 0</pose>
         <geometry><cylinder><radius>0.016</radius><length>0.935</length></cylinder></geometry>
@@ -457,11 +457,13 @@
     </link>
     <joint name="stereo_right_joint" type="fixed"><parent>base_link</parent><child>stereo_right_link</child></joint>
 
+    <!-- Velodyne Puck LITE (VLP-16 LITE): 16 channels over +-15 deg, 0.2 deg azimuth at 10 Hz, 100 m,
+         +-3 cm typical accuracy (range noise sigma 1.5 cm), 590 g, 103 mm x 72 mm -->
     <link name="velodyne_link">
       <pose>0.15 0 1.65 0 0 0</pose>
-      <inertial><mass>0.8</mass><inertia><ixx>1e-3</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1e-3</iyy><iyz>0</iyz><izz>1e-3</izz></inertia></inertial>
+      <inertial><mass>0.59</mass><inertia><ixx>6.5e-4</ixx><ixy>0</ixy><ixz>0</ixz><iyy>6.5e-4</iyy><iyz>0</iyz><izz>7.9e-4</izz></inertia></inertial>
       <visual name="velodyne_visual">
-        <geometry><cylinder><radius>0.052</radius><length>0.072</length></cylinder></geometry>
+        <geometry><cylinder><radius>0.0517</radius><length>0.0717</length></cylinder></geometry>
         <material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.3 0.3 0.3 1</diffuse></material>
       </visual>
       <sensor name="velodyne" type="gpu_lidar">
@@ -472,7 +474,7 @@
             <vertical><samples>16</samples><resolution>1</resolution><min_angle>-0.2618</min_angle><max_angle>0.2618</max_angle></vertical>
           </scan>
           <range><min>0.4</min><max>100</max><resolution>0.01</resolution></range>
-          <noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise>
+          <noise><type>gaussian</type><mean>0</mean><stddev>0.015</stddev></noise>
         </lidar>
         <always_on>1</always_on>
         <update_rate>10</update_rate>

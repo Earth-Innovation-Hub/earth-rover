@@ -18,7 +18,9 @@ says the rover stands at now less 3 deg.
 Unknown cells are allowed at a cost. Each frontier's path cost is the cheapest tree node near it. Pick
 the frontier with the most gain for the cost (cells x exp(-cost / lambda)), shortcut its tree path, send
 one waypoint (the farthest point along it within step_m that one forward arc-and-straight from the
-rover reaches cleanly, which is what PX4's pursuit drives) as a goto, and replan on arrival. Frontiers
+rover reaches cleanly, which is what PX4's pursuit drives) as a goto. Plans run on a worker thread:
+within preplan_m of a waypoint the next leg can be planned from that waypoint's pose, but it is
+only taken after confirmed arrival and a check against the latest map. Frontiers
 that are unreachable, fail, or survive a visit are dropped. With no frontier left (or the budget spent)
 it drives home on the same planner, holds, and asks the mapper to save the map (map/save).
 
@@ -37,6 +39,7 @@ time. A session ends in state 'done' with a result on explore/status, then the e
 Timers run on the SLAM pose stamps (sim time); a stamp jumping back (simulation reset) exits the
 process for its restart policy to bring back fresh."""
 import json, math, os, time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import rclpy
@@ -51,6 +54,7 @@ from sensor_msgs.msg import Image, Imu
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker
 
+from nav_safety import GroundEvidence, MeshBoundary, stop_fan
 from rrt_star import Footprint, RRTStarCar, Terrain, cs_path, cs_poses
 
 RES = 0.25
@@ -97,8 +101,54 @@ class Explorer(Node):
             pitch_max=math.radians(float(P('pitch_max_deg', 20.0))),
             # over the first escape_m the map is what the lidar saw from farther off (it cannot see the ground
             # within ~5 m), so poses there need only this, or the margin the IMU measures now less 3 deg
-            escape_min=math.radians(float(P('escape_margin_min_deg', 12.0))))
-        self.escape_m = float(P('escape_m', 5.0))
+            escape_min=math.radians(float(P('escape_margin_min_deg', 12.0))),
+            # unseen ground costs like ground halfway to the limit: badger rolled on a mound whose far side the
+            # map had never seen and whose top it had filled in from the lower ground around it
+            unknown_risk=float(P('unknown_terrain_risk', 0.5)),
+            escape_hazard_m=float(P('escape_hazard_m', 1.0)))
+        # the relaxed zone is what the rover stands on and just ahead of it (the lidar does not see the ground
+        # under the body); at 5 m most of every leg was checked at 12 deg with hazards excused, and badger
+        # rolled inside it. A leg planned ahead starts at a waypoint the map saw from a distance: no relaxation.
+        self.escape_m = float(P('escape_m', 2.0))
+        self.ahead_escape_m = 0.0
+        # speed: PX4's offboard position mode drives at RO_SPEED_LIM, so the twin's speed governor sets it from
+        # <ns>/explore/speed; legs whose worst margin is under slow_margin_deg (or mostly unseen) go slow, the
+        # rest at the vehicle's own limit (speed_mps null)
+        self.slow_margin = float(P('slow_margin_deg', 25.0))
+        self.slow_speed, self.cruise_speed = float(P('slow_speed_mps', 0.7)), None
+        self.speed_cmd, self.speed_why = None, ''
+        # the accelerometer is the only measure of the rover's own attitude here: without it the map is
+        # levelled by drifting lidar odometry and a rover on its roof reads level
+        self.imu_timeout = float(P('imu_timeout_s', 1.0))
+        # holding still is safe, so wait out a bridge that drops the IMU for 20 s after a restart before ending
+        self.imu_fault_s = float(P('imu_fault_s', 30.0))
+        self.tipped_deg = float(P('tipped_deg', 45.0))
+        self.t_imu, self.t_imu_lost, self.imu_stamp = 0.0, None, None
+        # drop-offs: ground the lidar should have seen from where the rover has been (see void_cells). A Puck LITE
+        # 1 m up sees the ground from ~3.7 m out.
+        self.evidence = GroundEvidence(float(P('lidar_blind_m', 4.5)), float(P('void_range_m', 10.0)),
+                                       float(P('void_min_gap_m', .75)))
+        self.trail, self.trail_anchor = [], None
+        boundary = P('mesh_clearance_file', '')
+        self.boundary = MeshBoundary(boundary) if boundary else None
+        self.edge_buffer = float(P('mesh_edge_buffer_m', 3.5))
+        self.boundary_grid = None
+        self.track_error = float(P('max_track_error_m', 0.9))
+        self.stop_distance = max(.5, self.terrain_kw['speed'] * float(P('stop_latency_s', 1.0))
+                                 + self.terrain_kw['speed'] ** 2 / (2 * float(P('stop_decel_mps2', .75))))
+        # share of a waypoint's turn-out circle that may be ground not seen yet (it is seen on the way there;
+        # a drop-off, an obstacle or a known tip hazard on the circle still rules the waypoint out)
+        # At 0.25 no waypoint ever passed from a standing start: the 5 m round the rover is the lidar's blind zone.
+        self.exit_unknown = float(P('exit_unknown_frac', 0.75))
+        self.require_hold_ack = bool(P('require_hold_ack', False))
+        self.hold_id = 0
+        # the mapper stops publishing while its keyframe queue backs up; a plan on that map is a plan on ground
+        # the rover has already left behind
+        self.map_stale_s = float(P('map_stale_s', 6.0))            # to send a leg
+        self.map_leg_stale_s = float(P('map_leg_stale_s', 30.0))   # to keep driving one already checked
+        self.pose_stale_s = float(P('pose_stale_s', 1.5))
+        self.map_stamp, self.t_map, self.t_pose, self.map_data = None, 0., 0., None
+        self.stale_reason = None
         self.terrain_cost = float(P('terrain_cost', 2.0))
         # lowest-return cells from sparse rings jump 0.3 m on ground of a few degrees, about 10 deg of attitude
         # between wheels 1.3 m apart: a 1.25 m median and a 0.25 m Gaussian (averaging over a contact patch)
@@ -116,6 +166,16 @@ class Explorer(Node):
         self.rrt_step = float(P('rrt_step_m', 4.0))
         self.rrt_bias = float(P('rrt_goal_bias', 0.2))
         self.rrt_time = float(P('rrt_time_s', 0.0))   # wall seconds; 0 = always draw rrt_samples
+        # stop regardless after this (0 = only rrt_samples bounds a plan whose tree reaches no target)
+        self.rrt_cap = float(P('rrt_time_cap_s', 2.0 * self.rrt_time))
+        self.rrt_patience = int(P('rrt_patience', 300))  # samples without a target getting cheaper
+        # plan the next leg from the waypoint before arrival (0 = plan on arrival). Dispatch only
+        # after confirmed arrival, near the predicted start, and after rechecking on the live map.
+        self.preplan_m = float(P('preplan_m', 6.0))
+        self.handover_m = float(P('handover_m', 3.0))
+        # between cycles whose tree reached nothing: a stunted tree takes well under a second, and the replan
+        # limits are there to let the map and the SLAM pose settle, not to be spent within a few seconds
+        self.replan_wait = float(P('replan_wait_s', 3.0))
         self.stuck_s = float(P('stuck_s', 30.0))
         self.save_dir = P('save_dir', '')
         self.service = bool(P('service', False))
@@ -128,19 +188,25 @@ class Explorer(Node):
         self.grid = self.doc = self.pose = None
         self.yaw = 0.0
         self.sim_t = None                         # latest slam/pose stamp (s): the explorer's clock
+        self.control = MutuallyExclusiveCallbackGroup()
         self.create_subscription(OccupancyGrid, f'{ns}/map/occupancy', lambda m: setattr(self, 'grid', m), 1)
         self.create_subscription(String, f'{ns}/map/objects', self.on_doc, 1)
-        self.create_subscription(PoseStamped, f'{ns}/slam/pose', self.on_pose, 10)
+        self.create_subscription(PoseStamped, f'{ns}/slam/pose', self.on_pose, 10, callback_group=self.control)
         self.create_subscription(Image, f'{ns}/map/elevation', lambda m: setattr(self, 'elev', m), 1)
-        self.create_subscription(Imu, f'{ns}/mavros/imu/data_raw', self.on_imu, qos_profile_sensor_data)
-        self.create_subscription(String, f'{ns}/mission_supervisor/event', self.on_event, 10)
+        self.imu_sub, self.t_imu_sub = None, 0.0
+        self.subscribe_imu()
+        self.create_subscription(String, f'{ns}/mission_supervisor/event', self.on_event, 10,
+                                 callback_group=self.control)
         self.cmd_pub = self.create_publisher(String, f'{ns}/mission_supervisor/command', 10)
         self.plan_pub = self.create_publisher(Path, f'{ns}/explore/plan', 1)
         self.tree_pub = self.create_publisher(Marker, f'{ns}/explore/tree', 1)
+        self.debug_pub = self.create_publisher(String, f'{ns}/explore/debug', 1)
         self.plan_stats = {}
         self.status_pub = self.create_publisher(String, f'{ns}/explore/status', 1)
         self.save_pub = self.create_publisher(String, f'{ns}/map/save', 1)
         self.summary_pub = self.create_publisher(String, f'{ns}/explore/summary', 1)
+        self.speed_pub = self.create_publisher(String, f'{ns}/explore/speed', 1)
+        self.lease_pub = self.create_publisher(String, f'{ns}/explore/lease', 1)
         self.cmd_sub, self.t_cmd_sub = None, time.time()
         if self.service:
             self.leg_pub = self.create_publisher(String, f'{ns}/explore/leg', 10)
@@ -153,8 +219,9 @@ class Explorer(Node):
         self.reset_session()
         self.state, self.t0 = ('standby' if self.service else 'waiting'), None
         self.t_done, self.t_summary = 0.0, 0.0
-        # planning takes seconds: tick on its own thread, so poses (and the sim clock) keep coming meanwhile
-        self.create_timer(1.0, self.tick, callback_group=MutuallyExclusiveCallbackGroup())
+        # plans run on their own thread (plan_job), so tick keeps watching the leg being driven meanwhile
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.create_timer(0.25, self.tick, callback_group=self.control)
         # its own group: status keeps flowing while tick plans (tens of seconds on a loaded host),
         # or the supervisor takes the silence for a dead explorer
         self.create_timer(1.0, self.publish_status, callback_group=MutuallyExclusiveCallbackGroup())
@@ -165,8 +232,17 @@ class Explorer(Node):
         a fresh subscription is announced again, so this is redone once after start and then in standby."""
         if self.cmd_sub is not None:
             self.destroy_subscription(self.cmd_sub)
-        self.cmd_sub = self.create_subscription(String, f'{self.ns}/explore/command', self.on_command, 10)
+        self.cmd_sub = self.create_subscription(String, f'{self.ns}/explore/command', self.on_command, 10,
+                                                callback_group=self.control)
         self.t_cmd_sub, self.cmd_resubs = time.time(), getattr(self, 'cmd_resubs', -1) + 1
+
+    def subscribe_imu(self):
+        """(Re)create the IMU subscription: the zenoh route to it can be lost like the command's."""
+        if self.imu_sub is not None:
+            self.destroy_subscription(self.imu_sub)
+        self.imu_sub = self.create_subscription(Imu, f'{self.ns}/mavros/imu/data_raw', self.on_imu,
+                                                qos_profile_sensor_data)
+        self.t_imu_sub = time.monotonic()
 
     def reset_session(self):
         self.goal = self.wp = None                # goal (frontier, ENU) and current waypoint (ENU)
@@ -176,7 +252,12 @@ class Explorer(Node):
         self.d_sent = self.best_d = self.t_best = 0.0
         self.recoveries, self.stuck_at = 0, []
         self.replans = 0                      # cycles in a row whose tree reached nothing useful
+        self.t_replan = 0.0                   # clock() at the latest of them
         self.plan_margin = None
+        self.job = None                       # (request, future) of the plan in progress or not yet used
+        self.wp_axle = None                   # rear-axle pose (x, y, heading) the current leg ends at
+        self.active_arc, self.holding = None, None
+        self.ahead_k = self.arrived_k = -1    # the leg last planned ahead of, and the leg last arrived at
 
     def clock(self):
         return self.sim_t if self.sim_t is not None else time.time()
@@ -190,31 +271,127 @@ class Explorer(Node):
 
     def on_imu(self, m):
         a = m.linear_acceleration
-        self.acc = (self.acc + [(a.x, a.y, a.z)])[-100:]
+        stamp = self.stamp(m)
+        acc = (a.x, a.y, a.z)
+        if (self.imu_stamp is not None and stamp <= self.imu_stamp) or not all(map(math.isfinite, acc)):
+            return
+        self.acc = (self.acc + [acc])[-100:]
+        self.imu_stamp, self.t_imu = stamp, time.monotonic()
 
-    def start_margin(self):
-        """Tip-over margin (rad) the rover stands at now, from the accelerometer; None without one."""
-        if self.terrain is None or len(self.acc) < 20:
+    def imu_fresh(self):
+        return time.monotonic() - self.t_imu < self.imu_timeout and len(self.acc) >= 20
+
+    def tilt_deg(self):
+        """Body tilt from vertical (deg) from the accelerometer's mean over its last 0.5 s; None if stale."""
+        if not self.imu_fresh():
             return None
-        return self.terrain.margin_for_up(np.mean(self.acc, axis=0))
+        a = np.mean(self.acc[-50:], axis=0)
+        n = float(np.linalg.norm(a))
+        return math.degrees(math.acos(max(-1.0, min(1.0, a[2] / n)))) if n > 1.0 else None
+
+    @staticmethod
+    def stamp(msg):
+        return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def motion_fault(self):
+        if time.monotonic() - self.t_pose > self.pose_stale_s:
+            return 'SLAM pose stopped advancing'
+        tilt = self.tilt_deg()
+        if tilt is None:
+            return 'IMU unavailable'
+        if tilt > self.tipped_deg:
+            return 'rover tilted beyond its limit'
+        # a leg is at most step_m long and was checked end to end on a fresh map when it was sent; the mapper
+        # publishes nothing while it has three keyframes queued, 10-15 s at a time when the rover moves (a dead
+        # mapper also stops the pose, which holds within pose_stale_s), and holding at map_stale_s stopped every leg part-way
+        active = self.state in ('driving', 'homing') and self.active_arc is not None
+        limit = self.map_leg_stale_s if active else self.map_stale_s
+        if (self.map_stamp is None or time.monotonic() - self.t_map > limit
+                or self.sim_t - self.map_stamp > limit):
+            return 'integrated ground map stopped advancing'
+        return None
+
+    def tilt_round(self):
+        t = self.tilt_deg()
+        return None if t is None else round(t, 1)
+
+    def attitude_guard(self):
+        """Stop a session that has lost the IMU (hold at once, end it after imu_fault_s) or has tipped over.
+        True while it must not plan or drive."""
+        if self.state not in ('idle', 'driving', 'homing'):
+            self.t_imu_lost = None
+            return False
+        if not self.imu_fresh():
+            now = time.time()
+            if self.t_imu_lost is None:
+                self.t_imu_lost = now
+                self.get_logger().error(f'no IMU on mavros/imu/data_raw for {self.imu_timeout:.0f} s: holding '
+                                        '(the map is not levelled and the rover cannot tell it is tipping)')
+                self.pause_motion('IMU lost')
+            elif now - self.t_imu_lost > self.imu_fault_s:
+                self.finish(f'IMU lost for {now - self.t_imu_lost:.0f} s: not driving blind')
+            elif now - self.t_imu_lost > 3.0 and time.monotonic() - self.t_imu_sub > 5.0:
+                self.subscribe_imu()
+            return True
+        if self.t_imu_lost is not None:
+            self.get_logger().info(f'IMU back after {time.time() - self.t_imu_lost:.1f} s')
+            self.t_imu_lost = None
+        tilt = self.tilt_deg()
+        if tilt is not None and tilt > self.tipped_deg:
+            self.get_logger().error(f'tipped over: body {tilt:.0f} deg from vertical; stopping')
+            self.finish(f'tipped over ({tilt:.0f} deg from vertical)')
+            return True
+        return False
+
+    def leg_speed(self, arc):
+        """(speed m/s, why) for the checked command arc: slow where the worst margin along it is under
+        slow_margin_deg or most of it is on ground the map has not seen."""
+        if self.live_tree.terrain is None:
+            return self.cruise_speed, 'no terrain map'
+        distance = float(np.linalg.norm(np.diff(arc[:, :2], axis=0), axis=1).sum())
+        m = self.margins(arc, self.live_tree.terrain)
+        known = np.isfinite(m) | np.isneginf(m)
+        worst = math.degrees(float(m[known].min())) if known.any() else None
+        if worst is not None and worst < self.slow_margin:
+            return self.slow_speed, f'margin {worst:.0f} deg within {distance:.0f} m'
+        if known.mean() < 0.5:
+            return self.slow_speed, f'{100 * (1 - known.mean()):.0f}% of the leg on unseen ground'
+        return self.cruise_speed, f'margin {worst:.0f} deg' if worst is not None else 'flat'
+
+    def publish_speed(self):
+        active = self.state in ('driving', 'homing', 'idle')
+        self.speed_pub.publish(String(data=json.dumps({'session': self.session, 'speed_mps': self.speed_cmd if active else None,
+                                                       'why': self.speed_why if active else 'not driving'})))
 
     def on_pose(self, m):
-        t = m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec
+        t = self.stamp(m)
         if self.sim_t is not None and t < self.sim_t - 2.0:
             self.get_logger().warning(f'sim time went back {self.sim_t - t:.0f} s (simulation reset); exiting to start fresh')
             os._exit(3)
-        self.sim_t = max(t, self.sim_t or t)
         xy = (m.pose.position.x, m.pose.position.y)
         q = m.pose.orientation
+        if ((self.sim_t is not None and t <= self.sim_t)
+                or not all(math.isfinite(v) for v in (*xy, q.w, q.x, q.y, q.z))):
+            return
+        self.sim_t, self.t_pose = t, time.monotonic()
         self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         if self.last_xy is not None:
             self.driven += math.dist(xy, self.last_xy)
         self.pose, self.last_xy = xy, xy
+        if self.trail_anchor is None or math.dist(xy, self.trail_anchor) >= 1.0:
+            self.trail_anchor = xy
+            self.trail.append((t, xy))
+            if len(self.trail) > 5000:
+                del self.trail[:1000]
 
     def on_event(self, m):
         try:
             ev = json.loads(m.data)
         except ValueError:
+            return
+        if ev.get('type') == 'held':
+            if self.holding and ev.get('hold_id') == self.holding[0]:
+                self.holding = None
             return
         if self.state not in ('driving', 'homing') or ev.get('target_id') != self.tid():
             return
@@ -222,6 +399,7 @@ class Explorer(Node):
             self.arrived()
         elif ev.get('type') == 'failed':
             self.get_logger().warning(f"waypoint failed: {ev.get('reason')}; dropping goal")
+            self.pause_motion('waypoint failed')
             self.drop_goal()
 
     def on_command(self, m):
@@ -294,7 +472,62 @@ class Explorer(Node):
     def hold(self, reason):
         self.command({'type': 'hold', 'reason': f'explorer: {reason}'})
 
+    def pause_motion(self, reason):
+        """Invalidate the checked leg and wait for confirmation before replacing it."""
+        self.job = self.active_arc = None
+        if self.state not in ('driving', 'homing'):
+            return
+        self.homing = self.homing or self.state == 'homing'
+        self.state = 'idle'
+        self.hold_id += 1
+        tag = f'{self.session or self.base}-{self.hold_id}'
+        self.holding = (tag, time.monotonic(), reason)
+        self.t_hold = 0.
+        self.check_hold()
+
+    def check_hold(self):
+        if self.holding is None:
+            return False
+        tag, started, reason = self.holding
+        now = time.monotonic()
+        if not self.require_hold_ack and now - started >= 1.5:
+            self.holding = None
+            return False
+        if now - started > 8.:
+            self.finish(f'hold not acknowledged: {reason}')
+            return True
+        if now - self.t_hold >= 1.:
+            self.t_hold = now
+            self.hold(f'[hold:{tag}] {reason}')  # supervisor forwards reason unchanged
+        return True
+
+    def leg_path(self):
+        """The checked arc as the points the vehicle origin passes, [[n, e], ...] about 0.25 m apart, for the
+        executor to steer along: PX4's offboard position mode heads straight for whatever point it is given,
+        so given only the waypoint it cuts every curve and leaves the corridor that was checked."""
+        arc = self.active_arc
+        if arc is None or len(arc) < 2:
+            return None
+        spacing = float(np.median(np.linalg.norm(np.diff(arc[:, :2], axis=0), axis=1)))
+        step = max(1, int(round(0.25 / max(spacing, 0.02))))
+        keep = np.r_[np.arange(0, len(arc) - 1, step), len(arc) - 1]
+        c, s = np.cos(arc[keep, 2]), np.sin(arc[keep, 2])
+        e, n = arc[keep, 0] - self.axle * c, arc[keep, 1] - self.axle * s
+        if not (np.isfinite(e).all() and np.isfinite(n).all()):
+            return None
+        return [[round(float(a), 2), round(float(b), 2)] for a, b in zip(n, e)]
+
+    def lease(self):
+        doc = {'target_id': self.tid(), 'issued': time.time()}
+        # with every lease, so the executor has the path before it accepts the leg and after a lost message
+        path = self.leg_path() if self.state in ('driving', 'homing') else None
+        if path is not None:
+            doc['path'] = path
+        self.lease_pub.publish(String(data=json.dumps(doc)))
+
     def send(self, xy, repeat=False):
+        if self.holding is not None or self.motion_fault() is not None:
+            return False
         if not repeat:
             self.k += 1
             self.t_wp = self.t_best = self.clock()
@@ -303,10 +536,14 @@ class Explorer(Node):
                'n': round(xy[1], 2), 'e': round(xy[0], 2), 'arrive_radius_m': 2.0}
         if repeat:
             cmd['repeat'] = True
+        self.lease()
         self.command(cmd)
         self.t_sent = time.time()
+        return True
 
     def arrived(self):
+        self.arrived_k = self.k
+        self.active_arc = None
         if self.state == 'homing':
             if self.target is not None and math.dist(self.pose, self.target) < self.arrive_r:
                 self.finish('arrived' if self.mode == 'navigate' else None)
@@ -328,23 +565,49 @@ class Explorer(Node):
         if result is None:
             result = 'explored' + (', back home' if self.target is not None and self.pose is not None
                                    and math.dist(self.pose, self.target) < self.arrive_r else '')
+            if self.dropped and not self.visited and self.driven - self.driven0 < 1.0:
+                result = f'could not leave the start: no safe leg to any of {len(self.dropped)} frontiers'
         if hold:
             self.hold(f'{self.mode} done: {result}')
+        self.job = self.active_arc = self.holding = None
         self.state, self.t_done, self.result = 'done', time.time(), result
         el = self.clock() - self.t0 if self.t0 is not None else 0.0
         self.get_logger().info(f'{self.mode} done ({result}) after {el:.0f} s, {self.driven - self.driven0:.0f} m; '
                                f'{len(self.visited)} frontiers visited, {len(self.dropped)} dropped; map save -> {self.save_dir}')
 
     # ---------------- planning
-    def cost_grid(self):
-        g = self.grid
+    def refresh_map(self):
+        g, e = self.grid, self.elev
+        if g is None or (self.use_terrain and e is None):
+            return
+        stamp = self.stamp(g)
+        if (stamp <= 0 or (self.map_stamp is not None and (stamp < self.map_stamp
+                or stamp == self.map_stamp and self.map_radius == self.max_r))
+                or (self.use_terrain and (self.stamp(e) != stamp or e.header.frame_id != g.header.frame_id))):
+            return
+        data = self.cost_grid(g, e, stamp)
+        if data is not None:
+            if self.map_stamp != stamp:
+                self.t_map = time.monotonic()
+            self.map_stamp, self.map_radius, self.map_data = stamp, self.max_r, data
+            clearance, unknown, org, elev, void = data
+            terrain = Terrain(elev, org, RES, **self.terrain_kw, stride=1, void=void) if elev is not None else None
+            self.live_tree = RRTStarCar(clearance, org, RES, self.fp, self.turn_r, unknown=unknown, ds=0.25,
+                                        max_nodes=1, terrain=terrain)
+
+    def cost_grid(self, g, e, stamp):
         w, h, r0 = g.info.width, g.info.height, g.info.resolution
         ox, oy = g.info.origin.position.x, g.info.origin.position.y
         v = np.array(g.data, np.int16).reshape(h, w)
+        if not math.isfinite(r0) or r0 <= 0:
+            return None
         f = int(round(RES / r0))
+        if f < 1 or not math.isclose(f * r0, RES, abs_tol=1e-5):
+            return None
         H, W = h // f, w // f
         v = v[:H * f, :W * f].reshape(H, f, W, f)
         occ = (v >= 65).any(axis=(1, 3))
+        seen_occ = occ.copy()
         unknown = (v < 0).all(axis=(1, 3))
         yy, xx = np.mgrid[0:H, 0:W]
         cx, cy = ox + (xx + 0.5) * RES, oy + (yy + 0.5) * RES
@@ -366,17 +629,46 @@ class Explorer(Node):
         # max_radius_m bounds the goals; the rover may drive a little past it on the way
         occ |= np.hypot(cx, cy) > self.max_r + 10.0
         # cell centre to the nearest obstacle cell's edge
-        return np.maximum(ndimage.distance_transform_edt(~occ) * RES - RES / 2, 0.0), unknown, (ox, oy), self.elevation(H, W, f)
-
-    def elevation(self, H, W, f):
-        """map/elevation on the planning grid, gaps up to 1 m filled from the nearest known cell (the lidar's
-        rings leave stripes between them at range), median-filtered over elevation_median_m and blurred by
-        elevation_blur_m; None without one."""
-        m = self.elev
-        if not self.use_terrain or m is None or m.width != self.grid.info.width or m.height != self.grid.info.height:
+        org = ox, oy
+        raw = self.raw_elevation(e, h, w, H, W, f) if self.use_terrain else None
+        if self.use_terrain and (raw is None or not np.isfinite(raw).any()):
             return None
-        e = np.frombuffer(bytes(m.data), np.float32).reshape(m.height, m.width).astype(float)
-        e = e[:H * f, :W * f].reshape(H, f, W, f).min(axis=(1, 3)) if f > 1 else e[:H, :W]
+        void = None
+        if raw is not None:
+            observers = [p for t, p in self.trail if t <= stamp]
+            self.trail = [(t, p) for t, p in self.trail if t > stamp]
+            void = self.evidence.update(raw, org, RES, observers, seen_occ)
+            if void.any():
+                void = ndimage.distance_transform_edt(~void) * RES <= .5
+        elev = self.elevation(raw, void) if raw is not None else None
+        if self.boundary is not None:
+            key = org, H, W
+            if self.boundary_grid is None or self.boundary_grid[0] != key:
+                self.boundary_grid = key, self.boundary.sample(cx, cy) < self.edge_buffer
+            static = self.boundary_grid[1]
+            void = static if void is None else void | static
+            occ |= static
+        return (np.maximum(ndimage.distance_transform_edt(~occ) * RES - RES / 2, 0.0), unknown, (ox, oy), elev,
+                void)
+
+    @staticmethod
+    def raw_elevation(m, h, w, H, W, f):
+        if (m is None or (m.height, m.width) != (h, w) or m.encoding != '32FC1'
+                or m.step != 4 * w or len(m.data) != 4 * w * h):
+            return None
+        e = np.frombuffer(bytes(m.data), '>f4' if m.is_bigendian else '<f4').reshape(h, w).astype(float)
+        if f > 1:
+            cells = e[:H * f, :W * f].reshape(H, f, W, f)
+            e = np.where(np.isfinite(cells), cells, np.inf).min(axis=(1, 3))
+        e[~np.isfinite(e)] = np.nan
+        return e
+
+    def elevation(self, raw, void):
+        """map/elevation on the planning grid, gaps up to 1 m filled from the highest known cell within 1 m (the
+        lidar's rings leave stripes between them at range, and the gap behind a crest is the crest's far side:
+        filling it from the low side made a mound read as a plain), median-filtered over elevation_median_m and
+        blurred by elevation_blur_m; None without one."""
+        e = raw.copy()
         gap = ~np.isfinite(e)
         if gap.all():
             return e
@@ -384,9 +676,13 @@ class Explorer(Node):
         if gap.any():
             d, (ii, jj) = ndimage.distance_transform_edt(gap, return_indices=True)
             fill = gap & (d * RES <= 1.0)
-            e[fill] = e[ii[fill], jj[fill]]
+            if void is not None:
+                fill &= ~void
+            r = int(round(1.0 / RES))
+            disk = np.hypot(*np.mgrid[-r:r + 1, -r:r + 1]) <= r
+            e[fill] = ndimage.grey_dilation(np.where(gap, -np.inf, e), footprint=disk)[fill]
         known = np.isfinite(e)
-        full = e[ii, jj] if ii is not None else e.copy()       # the filters must not see NaN
+        full = np.where(known, e, e[ii, jj]) if ii is not None else e.copy()   # the filters must not see NaN
         k = int(round(self.elev_median / RES)) | 1
         if k > 1:
             full = ndimage.median_filter(full, size=k)
@@ -419,37 +715,39 @@ class Explorer(Node):
             out = sorted(outside, key=lambda q: math.dist(q[0], self.focus[:2]))[:3]
         return out
 
-    def approach(self, clearance, org, c, r):
-        """A free point r from c (an object's centre), the nearest to the rover; c itself if none is free."""
+    def approach(self, clearance, org, c, r, frm):
+        """A free point r from c (an object's centre), the nearest to frm; c itself if none is free."""
         best = None
         for a in np.linspace(0, 2 * math.pi, 24, endpoint=False):
             p = (c[0] + r * math.cos(a), c[1] + r * math.sin(a))
             i, j = int((p[1] - org[1]) / RES), int((p[0] - org[0]) / RES)
             if not (0 <= i < clearance.shape[0] and 0 <= j < clearance.shape[1]) or clearance[i, j] < 1.0:
                 continue
-            d = math.dist(p, self.pose)
+            d = math.dist(p, frm)
             if best is None or d < best[0]:
                 best = (d, p)
         return best[1] if best else c
 
-    def plan(self, clearance, unknown, org, targets, elev=None):
-        start, yaw = self.axle_pose()
+    def plan(self, clearance, unknown, org, targets, elev, q, void=None):
+        """(tree, stats, terrain) grown from the request's start pose."""
         t0 = time.time()
-        self.terrain, gpu, t_ter = None, False, 0.0
+        terrain, gpu, t_ter = None, False, 0.0
         if elev is not None:
-            self.terrain = Terrain(elev, org, RES, **self.terrain_kw)
-            gpu = self.terrain.precompute((-1.0 / self.turn_r, 0.0, 1.0 / self.turn_r))
+            terrain = Terrain(elev, org, RES, **self.terrain_kw, void=void)
+            gpu = terrain.precompute((-1.0 / self.turn_r, 0.0, 1.0 / self.turn_r))
             t_ter = time.time() - t0
         tree = RRTStarCar(clearance, org, RES, self.fp, self.turn_r, unknown=unknown, step=self.rrt_step,
                           unknown_cost=1.5, max_nodes=self.rrt_samples + 1, ds=0.25,
-                          terrain=self.terrain, terrain_cost=self.terrain_cost)
-        m0 = self.start_margin()
-        tree.grow(start, yaw, targets, self.rrt_samples, self.rrt_bias, start_skip=self.escape_m, start_margin=m0,
-                  time_limit=self.rrt_time)
-        self.plan_stats = {'nodes': tree.n, 'edge_checks': tree.checks, 'plan_ms': round(1000 * (time.time() - t0)),
-                           'terrain': 'gpu' if gpu else ('cpu' if self.terrain else 'off'), 'terrain_ms': round(1000 * t_ter),
-                           'imu_margin_deg': None if m0 is None else round(math.degrees(m0), 1)}
-        return tree
+                          terrain=terrain, terrain_cost=self.terrain_cost)
+        # the tip-over margin the rover stands at now, from the accelerometer (not where a plan ahead starts)
+        m0 = terrain.margin_for_up(q['acc']) if terrain is not None and q['acc'] is not None else None
+        tree.grow(q['start'], q['yaw'], targets, self.rrt_samples, self.rrt_bias, start_skip=q['escape'],
+                  start_margin=m0, time_limit=self.rrt_time, time_cap=self.rrt_cap, patience=self.rrt_patience)
+        stats = {'nodes': tree.n, 'edge_checks': tree.checks, 'plan_ms': round(1000 * (time.time() - t0)),
+                 'stop': tree.stop, 'ahead': q['ahead'],
+                 'terrain': 'gpu' if gpu else ('cpu' if terrain else 'off'), 'terrain_ms': round(1000 * t_ter),
+                 'imu_margin_deg': None if m0 is None else round(math.degrees(m0), 1)}
+        return tree, stats, terrain
 
     def tip_state(self):
         """(margin, pitch, roll) in degrees where the rover stands, from the map; None if unknown."""
@@ -460,9 +758,17 @@ class Explorer(Node):
 
     def plan_margin_deg(self, dense):
         """Smallest tip-over margin along the planned curve (degrees), or None."""
-        t = self.terrain
-        if t is None:
+        if self.terrain is None:
             return None
+        m = self.margins(dense)
+        m = m[np.isfinite(m) | np.isneginf(m)]
+        if not len(m):
+            return None
+        return round(math.degrees(float(m.min())), 1) if np.isfinite(m.min()) else float('-inf')
+
+    def margins(self, dense, t=None):
+        """Tip-over margin per pose of a curve (radians; NaN unknown ground, -inf a pitch or belly hazard)."""
+        t = t or self.terrain
         kap = t.curvature(dense)
         if t.table is not None:
             m = t.lookup(dense, kap)
@@ -473,63 +779,159 @@ class Explorer(Node):
             if known.any():
                 mk, pitch, _, gap = t.attitude(dense[known], kap[known], z[known])
                 m[known] = t.hazard_margin(mk, pitch, gap)
-        m = m[np.isfinite(m) | np.isneginf(m)]
-        if not len(m):
-            return None
-        return round(math.degrees(float(m.min())), 1) if np.isfinite(m.min()) else float('-inf')
+        m[t.in_void(dense)] = -np.inf
+        return m
 
-    def next_waypoint(self, dense, tree):
-        """Rear-axle pose along the driven curve at up to step_m of arc, pulled back until one forward
-        arc-and-straight from the rover reaches it cleanly (the shape PX4's pursuit drives); never closer
-        than MIN_WP along the curve unless the goal itself is closer (PX4 stops inside its own
-        acceptance radius, up to RA_ACC_RAD_MAX = 4 m)."""
-        s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(dense[:, :2], axis=0).T))])
-        if s[-1] <= self.MIN_WP:
-            return dense[-1]
+    def stopping_clear(self, pose, tree):
+        samples = stop_fan(pose, self.stop_distance, min(self.turn_r, 2.2)).reshape(-1, 3)
+        ter = tree.terrain
+        if ter is not None and ter.in_void(samples).any():
+            return False
+        return (self.boundary is None or
+                bool((self.boundary.sample(samples[:, 0], samples[:, 1]) >= self.edge_buffer).all()))
+
+    def current_margin(self, tree):
+        if tree.terrain is not None:
+            tree.start_margin = tree.terrain.margin_for_up(np.mean(self.acc[-50:], axis=0))
+
+    def next_waypoint(self, dense):
+        """Recheck the steerable approach and stopping area on the latest coherent map."""
+        tree = self.live_tree
         start, yaw = self.axle_pose()
-        for k in np.flatnonzero((s <= self.step) & (s >= self.MIN_WP))[::-1][::2]:
-            if math.isfinite(tree.car_edge(start, yaw, dense[k, :2], self.escape_m)[0]):
-                return dense[k]
-        return dense[int(np.searchsorted(s, self.MIN_WP))]
+        if not self.stopping_clear((*start, yaw), tree):
+            self.waypoint_rejection = 'current braking corridor intersects a drop-off'
+            return None
+        self.current_margin(tree)
+        s = np.r_[0., np.cumsum(np.linalg.norm(np.diff(dense[:, :2], axis=0), axis=1))]
+        candidates = [len(dense) - 1] if s[-1] <= self.MIN_WP else np.flatnonzero(
+            (s <= self.step) & (s >= self.MIN_WP))[::-1][::2]
+        rejected = dict(near=0, arc=0, exit=0, braking=0)
+        for k in candidates:
+            xy = dense[k, :2]
+            if math.dist(start, xy) < 1.5:
+                rejected['near'] += 1
+                continue
+            cost, heading, arc = tree.car_edge(start, yaw, xy, self.escape_m)
+            if not math.isfinite(cost):
+                rejected['arc'] += 1
+                continue
+            # The executor may acknowledge arrival before the exact waypoint.
+            stop_sites = arc[np.r_[np.flatnonzero(np.linalg.norm(arc[:, :2] - xy, axis=1) <= 2.0)[::4],
+                                   len(arc) - 1]]
+            if not all(tree.loopable_pose(p[:2], p[2], self.exit_unknown) for p in stop_sites):
+                rejected['exit'] += 1
+                continue
+            if not all(self.stopping_clear(p, tree) for p in stop_sites):
+                rejected['braking'] += 1
+                continue
+            self.waypoint_rejection = ''
+            return (xy[0], xy[1], heading), arc
+        self.waypoint_rejection = f'{len(candidates)} candidates: ' + ', '.join(
+            f'{key}={value}' for key, value in rejected.items())
+        return None
+
+    def monitor_arc(self):
+        """The executor steers along the checked arc; hold only if the axle has left that corridor.
+
+        Heading alone is not enough: an Ackermann rover on the path lags the path tangent by tens of
+        degrees into a turn (PX4's yaw loop), and that used to stop every curved leg within a second
+        while the cross-track was still centimetres."""
+        if self.active_arc is None:
+            return 'no checked arc for active waypoint'
+        arc, tree = self.active_arc, self.live_tree
+        xy, yaw = self.axle_pose()
+        distances = np.linalg.norm(arc[:, :2] - xy, axis=1)
+        k = int(np.argmin(distances))
+        if distances[k] > self.track_error:
+            return 'left the checked waypoint corridor'
+        if not self.stopping_clear((*xy, yaw), tree):
+            return 'drop-off in braking corridor'
+        self.current_margin(tree)
+        travelled = float(np.linalg.norm(np.diff(arc[:k + 1, :2], axis=0), axis=1).sum())
+        if not tree.clear_at(arc[k:], max(0., self.escape_m - travelled)):
+            return 'active waypoint is no longer clear on the current map'
+        return None
 
     MIN_WP = 5.0
     BOXED_IN = 20                                     # tree nodes under which the rover could not get out
 
     def choose(self, tree, cands):
-        best = None
+        """(best (score, frontier, node, cost, cells) or None, frontiers already as close as they get,
+        what was decided about each frontier: [{c, cells, status, cost, score}] for the HUD)."""
+        best, seen, why = None, [], []
         for c, cells in cands:
+            row = {'c': [round(float(c[0]), 2), round(float(c[1]), 2)], 'cells': int(cells)}
+            why.append(row)
             cost, node = tree.cost_near(c, 3.0)
             if node < 0:
+                row['status'] = 'unreached'
                 continue
             if cost < 2.5:                            # already at the closest reachable point: seen what can be seen
-                self.visited.append(c)
+                seen.append(c)
+                row['status'] = 'seen'
                 continue
             cost, node = tree.cost_near_safe(c, 4.0)  # and somewhere it can turn round and leave
             if node < 0:
+                row['status'] = 'no safe stop'
+                continue
+            if cost < 2.5:                            # that place is where it stands: a 0 m leg, the same pick again
+                seen.append(c)
+                row['status'] = 'seen'
                 continue
             score = cells * math.exp(-cost / self.lam)
             if self.goal and math.dist(c, self.goal) < 4.0:
                 score *= 1.5                          # hysteresis: keep the current goal unless clearly beaten
+            row.update(status='scored', cost=round(float(cost), 1), score=round(float(score), 1))
             if best is None or score > best[0]:
                 best = (score, c, node, cost, cells)
-        return best
+        if best is not None:
+            for row in why:
+                if row.get('score') == round(float(best[0]), 1) and row['c'] == [round(float(best[1][0]), 2), round(float(best[1][1]), 2)]:
+                    row['status'] = 'chosen'
+        return best, seen, why
 
-    def tree_msg(self, tree):
+    @staticmethod
+    def tree_lines(tree):
+        """Each node's edge from its parent as driven (arc then straight): [(k, [[x, y], ...])]."""
+        out = []
+        for k in range(1, tree.n):
+            p = tree.parent[k]
+            cs = cs_path(tree.P[p], tree.H[p], tree.P[k], tree.R)
+            if cs is None:
+                continue
+            out.append((k, [[round(float(a[0]), 2), round(float(a[1]), 2)] for a in cs_poses(tree.P[p], tree.H[p], cs, tree.R, 0.75)]))
+        return out
+
+    def tree_msg(self, lines):
         m = Marker()
         m.header.frame_id, m.header.stamp = 'map', self.get_clock().now().to_msg()
         m.ns, m.id, m.type, m.action = 'rrt_star', 0, Marker.LINE_LIST, Marker.ADD
         m.pose.orientation.w = 1.0
         m.scale.x = 0.05
         m.color.r, m.color.g, m.color.b, m.color.a = 0.3, 0.8, 1.0, 0.5
-        for k in range(1, tree.n):                    # the edges as driven: arc then straight
-            p = tree.parent[k]
-            cs = cs_path(tree.P[p], tree.H[p], tree.P[k], tree.R)
-            if cs is None:
-                continue
-            pts = cs_poses(tree.P[p], tree.H[p], cs, tree.R, 0.75)
+        for _, pts in lines:
             for a, b in zip(pts, pts[1:]):
-                m.points += [Point(x=float(a[0]), y=float(a[1]), z=0.1), Point(x=float(b[0]), y=float(b[1]), z=0.1)]
+                m.points += [Point(x=a[0], y=a[1], z=0.1), Point(x=b[0], y=b[1], z=0.1)]
         return m
+
+    def debug_msg(self, q, r, lines, dense=None):
+        """What one planning cycle saw and chose, for the HUD (<ns>/explore/debug, JSON): the tree's edges
+        with their cost-to-come, the samples that did not join it and why, the verdict on every frontier,
+        and the leg taken (base_link points, as path_msg)."""
+        tree, st = r['tree'], r['stats']
+        doc = {'t': round(time.time(), 2), 'session': q['session'], 'kind': r['kind'], 'ahead': q['ahead'],
+               'homing': bool(r.get('homing', q['homing'])), 'stop': st.get('stop'), 'nodes': st.get('nodes'),
+               'plan_ms': st.get('plan_ms'), 'root': [round(v, 2) for v in (*q['start'], q['yaw'])],
+               'edges': [pts for _, pts in lines], 'edge_cost': [round(float(tree.cost[k]), 1) for k, _ in lines],
+               'rejected': [[round(x, 2), round(y, 2), w] for x, y, w in getattr(tree, 'rejected', [])],
+               'n_rejected': getattr(tree, 'n_rejected', {}), 'choices': r.get('choices', []),
+               'msg': r.get('msg') or r.get('result') or ''}
+        if r['kind'] == 'go':
+            g = r['goal']
+            doc.update(goal=[round(float(g[0]), 2), round(float(g[1]), 2)], cost=round(float(r['cost']), 1),
+                       where=r['where'] if r['homing'] else 'frontier', waypoint=[round(float(v), 2) for v in self.wp],
+                       path=[[round(float(v), 2) for v in self.to_base((x, y), h)] for x, y, h in dense[::2]])
+        return String(data=json.dumps(doc))
 
     def summary(self, status):
         doc = self.doc or {}
@@ -545,7 +947,9 @@ class Explorer(Node):
         out = {'t': round(time.time(), 1), 'sim_t': self.sim_t, 'pose': doc.get('pose'), 'known_m2': doc.get('known_m2'),
                'frontiers': len(doc.get('frontiers', [])), 'n_objects': len(doc.get('objects', [])),
                'objects': [{'id': o['id'], 'category': o['category'], 'e': o['center'][0], 'n': o['center'][1],
-                            'size_m': [o['length'], o['width'], o['height']], 'p_exists': o.get('p_exists')} for o in objs],
+                            'size_m': [o['length'], o['width'], o['height']], 'p_exists': o.get('p_exists'),
+                            **({'state': o['state']} if 'state' in o else {}),
+                            **({'trunk_r_m': o['trunk']['r']} if o.get('trunk') else {})} for o in objs],
                'buildings': counts, 'building_changes': changes,
                'explorer': {k: status[k] for k in ('state', 'session', 'mode', 'result', 'elapsed_s', 'budget_s',
                                                    'driven_m', 'visited', 'dropped', 'target', 'object_id')}}
@@ -564,8 +968,9 @@ class Explorer(Node):
         if s['objects']:
             more = s['n_objects'] - len(s['objects'])
             out.append('Objects found that are not on the prior map: ' + '; '.join(
-                f"{o['id']} {o['category']} at ({o['e']:.1f} E, {o['n']:.1f} N), "
-                f"{o['size_m'][0]:.1f} x {o['size_m'][1]:.1f} m, {o['size_m'][2]:.1f} m tall" for o in s['objects'])
+                f"{o['id']} {o['category']}{' (tentative)' if o.get('state') == 'tentative' else ''} at ({o['e']:.1f} E, {o['n']:.1f} N), "
+                f"{o['size_m'][0]:.1f} x {o['size_m'][1]:.1f} m, {o['size_m'][2]:.1f} m tall"
+                + (f", trunk {200 * o['trunk_r_m']:.0f} cm across" if 'trunk_r_m' in o else '') for o in s['objects'])
                 + (f'; and {more} smaller or less certain' if more > 0 else '') + '.')
         else:
             out.append('No objects found beyond the prior map.')
@@ -598,9 +1003,14 @@ class Explorer(Node):
                   'waypoint': self.wp, 'visited': len(self.visited), 'dropped': len(self.dropped),
                   'frontiers': len((self.doc or {}).get('frontiers', [])), 'known_m2': (self.doc or {}).get('known_m2'),
                   'recoveries': self.recoveries, 'planner': 'rrt_star', **self.plan_stats,
+                  'planning': self.job is not None and not self.job[1].done(),
                   'tip_margin_min_deg': round(math.degrees(self.terrain_kw['margin_min']), 1),
-                  'tip_now': self.tip_now, 'plan_tip_margin_deg': self.plan_margin}
+                  'tip_now': self.tip_now, 'plan_tip_margin_deg': self.plan_margin,
+                  'speed_mps': self.speed_cmd, 'speed_why': self.speed_why,
+                  'imu_age_s': round(time.monotonic() - self.t_imu, 1) if self.t_imu else None,
+                  'tilt_deg': self.tilt_round()}
         self.status_pub.publish(String(data=json.dumps(status)))
+        self.publish_speed()                          # the governor falls back to cruise speed when this stops
         if time.time() - self.t_summary >= 2.0:
             self.t_summary = time.time()
             self.summary_pub.publish(String(data=json.dumps(self.summary(status))))
@@ -617,21 +1027,32 @@ class Explorer(Node):
             return
         if self.t0 is None:
             self.t0, el = self.clock(), 0.0
+        self.refresh_map()
+        if self.check_hold():
+            return
+        if self.attitude_guard():
+            return
+        fault = self.motion_fault()
+        if fault is not None:
+            if fault != self.stale_reason:
+                self.get_logger().warning(f'{fault}: holding until inputs recover')
+            self.stale_reason = fault
+            self.pause_motion(fault)
+            return
+        self.stale_reason = None
         if self.state in ('driving', 'homing'):
+            fault = self.monitor_arc()
+            if fault:
+                self.get_logger().warning(f'{fault}: holding')
+                self.pause_motion(fault)
+                return
             now, d = self.clock(), math.dist(self.pose, self.wp)
             if d < self.best_d - 0.3:
                 self.best_d, self.t_best = d, now
-            if d < 3.5 and now - self.t_best > 5.0:
-                # PX4 stops inside its own acceptance radius, which can sit outside the executor's
-                # arrival radius (and SLAM can disagree by a metre): close enough and no longer closing in
-                self.arrived()
-                return
             if d > self.d_sent + 4.0:
                 self.get_logger().warning(f'running away from the waypoint ({d:.1f} m, sent at {self.d_sent:.1f} m); '
                                           'holding and replanning')
-                self.hold('off course')
-                self.homing = self.homing or self.state == 'homing'
-                self.state = 'idle'
+                self.pause_motion('off course')
                 return
             if now - self.t_best > self.stuck_s:
                 self.stuck_at = [p for p in self.stuck_at if math.dist(p, self.pose) < 1.5] + [self.pose]
@@ -645,119 +1066,244 @@ class Explorer(Node):
                 self.recoveries += 1
                 self.get_logger().warning(f'no progress for {self.stuck_s:.0f} s at ({self.pose[0]:.1f}, {self.pose[1]:.1f}); '
                                           'dropping the goal and replanning from here')
-                self.hold('stuck')
-                if self.state == 'homing':
-                    self.homing, self.state = True, 'idle'
-                else:
+                homing = self.state == 'homing'
+                self.pause_motion('stuck')
+                if not homing:
                     self.drop_goal()
                 return
             if now - self.t_wp > self.wp_timeout:
                 self.get_logger().warning('waypoint timed out; dropping goal')
-                if self.state == 'homing':
-                    self.state = 'idle'
-                else:
+                homing = self.state == 'homing'
+                self.pause_motion('waypoint timed out')
+                if not homing:
                     self.drop_goal()
             elif time.time() - self.t_sent > 5.0:
                 self.send(self.wp, repeat=True)
+            else:
+                self.lease()
+            if self.state in ('driving', 'homing'):
+                self.drive_ahead(d)
             return
+        if self.job is not None:
+            q, fut = self.job
+            if not fut.done():
+                return                                # planning (the rover waits at its last waypoint)
+            self.job = None
+            r = self.job_result(fut)
+            if r is not None and q['session'] == self.session and (not q['ahead'] or self.ahead_usable(q, r)):
+                self.apply(q, r)
+                return
         if self.doc.get('keyframes', 0) < 5 or (el < 30 and not self.service):
             return                                    # the first map is still being built
-        over = el > self.budget
-        if over and self.mode == 'navigate':
-            self.finish('timed out')
+        if self.replans and self.clock() - self.t_replan < self.replan_wait:
             return
+        q = self.request()
+        if q is not None:
+            self.job = (q, self.pool.submit(self.plan_job, q))
+
+    def request(self, ahead=False):
+        """What to plan: from the rover now, or (ahead) from the end of the leg it is driving. None when there
+        is nothing to plan; then, unless ahead, the session is finished here."""
+        el = self.clock() - self.t0
+        over = el > self.budget
+        end = (lambda result: None) if ahead else self.finish
+        if over and self.mode == 'navigate':
+            return end('timed out')
         homing = over or self.homing
         cands = [] if homing else self.candidates()
         if not cands:
-            homing = self.homing = True
+            homing = True
+            if not ahead:
+                self.homing = True
         if homing and self.target is None:
-            self.finish('budget spent' if over else 'explored')
-            return
-        if homing and math.dist(self.pose, self.target) < self.arrive_r:
-            self.finish('arrived' if self.mode == 'navigate' else ('budget spent, back home' if over else None))
-            return
-        started = (self.session, self.state)          # a stop or a new session can arrive while this plans
-        clearance, unknown, org, elev = self.cost_grid()
-        T = self.approach(clearance, org, self.target, self.arrive_r - 1.0) if self.object_id else self.target
-        where = 'home' if self.mode == 'explore' else 'target'
-        targets = [T] if homing else [c for c, _ in cands]
-        tree = self.plan(clearance, unknown, org, targets, elev)
-        self.tree_pub.publish(self.tree_msg(tree))
-        pick = None if homing else self.choose(tree, cands)
-        tail = None
-        if pick is None and not homing and self.replans < 3:
+            return end('budget spent' if over else 'explored')
+        start, yaw = (self.wp_axle[:2], self.wp_axle[2]) if ahead else self.axle_pose()
+        if homing and math.dist(self.wp if ahead else self.pose, self.target) < self.arrive_r:
+            return end('arrived' if self.mode == 'navigate' else ('budget spent, back home' if over else None))
+        return {'session': self.session, 'ahead': ahead, 'k': self.k, 'start': tuple(map(float, start)),
+                'yaw': float(yaw), 'base': self.wp if ahead else self.pose, 'homing': homing, 'over': over,
+                'cands': cands, 'target': self.target, 'object_id': self.object_id, 'arrive_r': self.arrive_r,
+                'mode': self.mode, 'replans': self.replans, 'map': self.map_data,
+                'escape': self.ahead_escape_m if ahead else self.escape_m,
+                'acc': np.mean(self.acc[-50:], axis=0) if not ahead and self.imu_fresh() else None}
+
+    def job_result(self, fut):
+        try:
+            return fut.result()
+        except Exception as e:                        # a planner bug must not take the explorer down
+            self.get_logger().error(f'planning failed: {e!r}')
+            return None
+
+    def plan_job(self, q):
+        """One planning cycle on the planning thread: reads the latest map messages, changes nothing on self.
+        Returns {'kind': 'go' | 'replan' | 'finish', ...} for apply()."""
+        clearance, unknown, org, elev, void = q['map']
+        T = self.approach(clearance, org, q['target'], q['arrive_r'] - 1.0, q['base']) if q['object_id'] else q['target']
+        where = 'home' if q['mode'] == 'explore' else 'target'
+        homing, notes = q['homing'], []
+        targets = [T] if homing else [c for c, _ in q['cands']]
+        tree, stats, terrain = self.plan(clearance, unknown, org, targets, elev, q, void)
+        pick, seen, why = (None, [], []) if homing else self.choose(tree, q['cands'])
+        out = {'notes': notes, 'seen': seen, 'where': where, 'set_homing': False, 'choices': why}
+        if pick is None and not homing and q['replans'] < 3:
             # a tree stunted by one bad pose or a half-built map is no reason to give up on the frontiers
-            self.replans += 1
-            self.get_logger().warning(f'no frontier reachable this cycle (tree of {tree.n} nodes); '
-                                      f'holding and replanning ({self.replans}/3)')
-            self.hold('replanning')
-            return
+            return {**out, 'kind': 'replan', 'limit': 3, 'tree': tree, 'stats': stats, 'terrain': terrain,
+                    'msg': f'no frontier reachable this cycle (tree of {tree.n} nodes)'}
         if pick is None:
-            homing = self.homing = True
-            if self.target is not None and math.dist(self.pose, self.target) < self.arrive_r:
-                self.finish('arrived' if self.mode == 'navigate' else None)   # it got there while this planned
-                return
-            if self.target is None:
+            homing, out['set_homing'] = True, True
+            if q['target'] is not None and math.dist(q['base'], q['target']) < q['arrive_r']:
+                return {**out, 'kind': 'finish', 'tree': tree, 'stats': stats, 'terrain': terrain,
+                        'result': 'arrived' if q['mode'] == 'navigate' else None}
+            if q['target'] is None:
                 # a tree that never left the rover means it is parked where no forward arc gets out
-                self.finish('explored' if tree.n >= self.BOXED_IN else
-                            f'boxed in: no forward way out from here (tree of {tree.n} nodes)')
-                return
+                return {**out, 'kind': 'finish', 'tree': tree, 'stats': stats, 'terrain': terrain,
+                        'result': 'explored' if tree.n >= self.BOXED_IN else
+                        f'boxed in: no forward way out from here (tree of {tree.n} nodes)'}
             if targets != [T]:
-                tree = self.plan(clearance, unknown, org, [T], elev)
-                self.tree_pub.publish(self.tree_msg(tree))
+                tree, stats, terrain = self.plan(clearance, unknown, org, [T], elev, q, void)
             # stop where it can turn round and leave: home is often cluttered (pads, the tower), and a
             # rover without reverse parked nose-in at it cannot start the next session
             # measured from the target, as arrival is, so the node it stops at counts as arrived
-            cost, node = tree.cost_near_safe(self.target, max(self.arrive_r - 0.5, 1.0))
-            tail = None
-            if node < 0:
-                cost, node = tree.connect(T, 6.0)   # a car reaches a point from a few metres back, not beside it
-                tail = T
-            if node < 0:
-                cost, node = tree.cost_near(T, 3.0)
-                tail = None
+            cost, node = tree.cost_near_safe(q['target'], max(q['arrive_r'] - 0.5, 1.0))
             if node < 0 and tree.n > 1:
                 # the target is past what this tree reached: go to its node nearest it and plan again from there
                 d = np.hypot(tree.P[:tree.n, 0] - T[0], tree.P[:tree.n, 1] - T[1])
                 for k in np.argsort(d):
-                    if d[k] >= math.dist(self.pose, T) - 3.0:
+                    if d[k] >= math.dist(q['base'], T) - 3.0:
                         break
                     if tree.loopable(int(k)):
                         node, cost = int(k), float(tree.cost[k])
-                        self.get_logger().info(f'{where} not reached by the tree; heading for its nearest safe node, '
-                                               f'{d[k]:.1f} m from {where}')
+                        notes.append(('info', f'{where} not reached by the tree; heading for its nearest safe node, '
+                                              f'{d[k]:.1f} m from {where}'))
                         break
-            if node < 0 and self.replans < 6:
-                self.replans += 1
-                self.get_logger().warning(f'{where} not reachable this cycle (tree of {tree.n} nodes); '
-                                          f'holding and replanning ({self.replans}/6)')
-                self.hold('replanning')
-                return
+            if node < 0 and q['replans'] < 6:
+                return {**out, 'kind': 'replan', 'limit': 6, 'tree': tree, 'stats': stats, 'terrain': terrain,
+                        'msg': f'{where} not reachable this cycle (tree of {tree.n} nodes)'}
             if node < 0:
-                self.get_logger().error(f'{where} unreachable on the map (tree of {tree.n} nodes); holding')
-                self.finish(f'{where} unreachable on the map')
-                return
-            goal = T
+                notes.append(('error', f'{where} unreachable on the map (tree of {tree.n} nodes); holding'))
+                return {**out, 'kind': 'finish', 'tree': tree, 'stats': stats, 'terrain': terrain,
+                        'result': f'{where} unreachable on the map'}
+            goal, cells = T, None
         else:
             _, goal, node, cost, cells = pick
-        if (self.session, self.state) != started:
+        dense = tree.densify(tree.shortcut(tree.path_poses(node), q['escape']))
+        bad = self.unsafe_along(dense, tree, terrain, q['escape'])
+        if bad is not None:
+            limit = 6 if homing else 3
+            if q['replans'] < limit:
+                return {**out, 'kind': 'replan', 'limit': limit, 'tree': tree, 'stats': stats, 'terrain': terrain,
+                        'msg': f'the leg to {where if homing else "the frontier"} crosses {bad}'}
+            notes.append(('error', f'every leg planned crosses {bad}; stopping'))
+            return {**out, 'kind': 'finish', 'tree': tree, 'stats': stats, 'terrain': terrain,
+                    'result': f'no safe leg: {bad}'}
+        return {**out, 'kind': 'go', 'tree': tree, 'stats': stats, 'terrain': terrain, 'homing': homing,
+                'goal': goal, 'cost': cost, 'cells': cells, 'dense': dense}
+
+    @staticmethod
+    def unsafe_along(dense, tree, terrain, escape):
+        """What makes the smoothed, densified leg unsafe (shortcutting can cut across a mound the tree went
+        round), or None: the planner's own per-pose test, with the relaxed start zone of the request."""
+        if len(dense) < 2 or not tree.footprint_clear(dense, escape):
+            return 'an invalid or blocked swept path'
+        if terrain is None:
+            return None
+        ok, _ = terrain.evaluate(dense, int(escape / tree.ds) + 1 if escape > 0 else 0, tree.start_margin)
+        if ok.all():
+            return None
+        k = int(np.flatnonzero(~ok)[0])
+        s = float(np.sum(np.hypot(*np.diff(dense[:k + 1, :2], axis=0).T))) if k else 0.0
+        return f'a tip hazard {s:.1f} m along it at ({dense[k, 0]:.1f}, {dense[k, 1]:.1f})'
+
+    def ahead_usable(self, q, r):
+        """A plan made ahead of the leg q['k'] still fits: the rover got to that leg's end, nothing since
+        changed what it was planning for, and it picked a goal not already seen."""
+        if r['kind'] != 'go' or q['k'] != self.k or self.arrived_k != q['k'] or self.state != 'idle':
+            return False
+        if q['homing'] != (self.clock() - self.t0 > self.budget or self.homing):
+            return False
+        if not r['homing'] and (r['goal'] in self.visited or r['goal'] in self.dropped):
+            return False
+        return math.dist(self.axle_pose()[0], q['start']) < self.handover_m + 1.0
+
+    def drive_ahead(self, d):
+        """Speculate from the end of the leg, but never fabricate an arrival to switch."""
+        if (self.job is None and 0 < self.preplan_m and d < self.preplan_m
+                and self.ahead_k != self.k and self.wp_axle is not None):
+            self.ahead_k = self.k
+            q = self.request(ahead=True)
+            if q is not None:
+                self.job = (q, self.pool.submit(self.plan_job, q))
+
+    def publish_debug(self, q, r, lines, dense=None):
+        try:
+            self.debug_pub.publish(self.debug_msg(q, r, lines, dense))
+        except Exception as e:                        # a view of the plan must not stop the rover acting on it
+            self.get_logger().error(f'debug message failed: {e!r}')
+
+    def apply(self, q, r):
+        """Act on a plan_job result (tick thread)."""
+        for level, msg in r['notes']:
+            getattr(self.get_logger(), level)(msg)
+        self.visited += [c for c in r['seen'] if c not in self.visited]
+        self.plan_stats, self.terrain = r['stats'], r['terrain']
+        lines = self.tree_lines(r['tree'])
+        self.tree_pub.publish(self.tree_msg(lines))
+        if r['set_homing']:
+            self.homing = True
+        if r['kind'] in ('replan', 'finish'):
+            self.publish_debug(q, r, lines)
+        if r['kind'] == 'replan':
+            self.replans += 1
+            self.t_replan = self.clock()
+            self.get_logger().warning(f"{r['msg']}; holding and replanning ({self.replans}/{r['limit']})")
+            self.hold('replanning')
             return
+        if r['kind'] == 'finish':
+            self.finish(r['result'])
+            return
+        dense, homing, goal = r['dense'], r['homing'], r['goal']
+        self.refresh_map()
+        if self.motion_fault():
+            return
+        checked = self.next_waypoint(dense)
+        if checked is None:
+            self.replans += 1
+            self.t_replan = self.clock()
+            if self.replans > 6:
+                self.finish('no clear arc to a waypoint with a safe exit')
+                return
+            if not homing and self.replans >= 2:
+                self.dropped.append(goal)
+            self.homing = self.homing or homing
+            self.get_logger().warning(f'no clear arc to a waypoint with a safe exit ({self.waypoint_rejection}); holding and '
+                                      f'replanning ({self.replans}/6)')
+            self.hold('no clear arc')
+            return
+        w, arc = checked
         self.replans = 0
-        dense = tree.densify(tree.shortcut(tree.path_poses(node, tail=tail), self.escape_m))
         self.goal = None if homing else goal
-        w = self.next_waypoint(dense, tree)
+        self.wp_axle = tuple(map(float, w))
         self.wp = self.to_base(w[:2], w[2])
         self.plan_pub.publish(self.path_msg(dense))
+        self.publish_debug(q, r, lines, dense)
         self.plan_margin = self.plan_margin_deg(dense)
         self.tip_now = self.tip_state()
+        self.active_arc = arc
+        self.speed_cmd, self.speed_why = self.leg_speed(arc)
         self.state = 'homing' if homing else 'driving'
-        self.send(self.wp)
-        what = where if homing else f'frontier ({goal[0]:.1f}, {goal[1]:.1f}) {cells} cells'
-        tip = (f', terrain {self.plan_stats["terrain"]} {self.plan_stats["terrain_ms"]} ms, '
-               f'tip margin now {self.plan_stats["imu_margin_deg"]} (imu) {self.tip_now} (map) / '
+        self.publish_speed()
+        if not self.send(self.wp):
+            self.pause_motion('inputs expired before waypoint dispatch')
+            return
+        el = self.clock() - self.t0
+        what = r['where'] if homing else f"frontier ({goal[0]:.1f}, {goal[1]:.1f}) {r['cells']} cells"
+        st = self.plan_stats
+        tip = (f', terrain {st["terrain"]} {st["terrain_ms"]} ms, '
+               f'tip margin now {st["imu_margin_deg"]} (imu) {self.tip_now} (map) / '
                f'plan min {self.plan_margin} deg') if self.terrain else ''
-        self.get_logger().info(f'{what}: RRT* cost {cost:.1f} m ({self.plan_stats["nodes"]} nodes, '
-                               f'{self.plan_stats["plan_ms"]} ms{tip}), waypoint ({self.wp[0]:.1f}, {self.wp[1]:.1f}) '
+        self.get_logger().info(f'{what}: RRT* cost {r["cost"]:.1f} m ({st["nodes"]} nodes, '
+                               f'{st["plan_ms"]} ms, {st["stop"]}{", planned ahead" if q["ahead"] else ""}{tip}), '
+                               f'waypoint ({self.wp[0]:.1f}, {self.wp[1]:.1f}) '
                                f'[{el:.0f} s, {self.driven:.0f} m, known {self.doc.get("known_m2")} m2]')
 
     def path_msg(self, dense):
@@ -786,6 +1332,8 @@ def main():
     except Exception:
         if rclpy.ok():                        # a stop signal shuts rclpy down under spin_once
             raise
+    finally:
+        n.pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == '__main__':

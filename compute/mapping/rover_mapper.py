@@ -20,8 +20,10 @@ Published as map/elevation (sensor_msgs/Image, 32FC1, NaN unknown; same width, h
 resolution as map/occupancy) for the planner's tip-over check.
 Semantic map:
   prior buildings  confirmed / missing / shifted (with the offset) / unobserved, from the walls' perimeter band
-  new objects      clusters of occupied cells outside the prior, labelled by size and height
-                   (car, tree, container, barrier, unknown), with an existence probability
+  new objects      clusters of occupied cells outside the prior, with an existence probability; labelled
+                   (car, tree, container, barrier, unknown) from the 3D points over each footprint, with
+                   heights above every scan's own ground, a trunk circle fit, and a promotion gate
+                   (objects3d.py; objects_3d:=false for the footprint-and-max-height rules alone)
   frontiers        free cells next to unknown, clustered
 Outputs under <ns>/: slam/pose (PoseStamped, map = world ENU), map/occupancy (OccupancyGrid),
 map/objects (String, JSON), slam/status (String, JSON).
@@ -39,6 +41,7 @@ lidar_xyz (lidar position in the body frame, m), res, half_extent, ground (plane
 the rover's own ground plane, for flat streets; local: from the lowest return within ~1.5 m, for terrain,
 so slopes under ~11 deg are ground and steeper ones, rocks and walls are obstacles)."""
 import json, math, os, queue, threading, time
+from contextlib import contextmanager
 
 import gtsam
 import numpy as np
@@ -51,12 +54,14 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
 from scipy import ndimage
 from sensor_msgs.msg import Image, Imu, NavSatFix, PointCloud2
 from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import MarkerArray
 
+import objects3d as o3
 import scene_outputs as so
 
 L_OCC, L_FREE, L_MIN, L_MAX = 0.85, -0.4, -4.0, 4.0
@@ -163,16 +168,20 @@ class Mapper(Node):
         self.align_last, self.bstate, self.objects, self.frontiers, self.next_id = {}, {}, [], [], 0
         self.last_rebuild, self.t0, self.t_rebuild = 0, time.time(), 0.0
         self.rebuild_s = float(P('rebuild_s', 20.0))
-        q, ns = qos_profile_sensor_data, self.ns
-        # IMU and GPS on their own thread with deep queues: a scan's ICP takes longer than five IMU samples,
-        # and a scan needs the gyro samples up to its own stamp before it can be registered
-        deep = lambda n: QoSProfile(depth=n, reliability=ReliabilityPolicy.BEST_EFFORT)
-        inputs = MutuallyExclusiveCallbackGroup()
-        self.create_subscription(Imu, f'{ns}/mavros/imu/data_raw', self.on_imu, deep(500), callback_group=inputs)
-        self.create_subscription(NavSatFix, f'{ns}/mavros/global_position/raw/fix', self.on_fix, deep(100), callback_group=inputs)
-        self.create_subscription(PointCloud2, f'{ns}/velodyne_points', self.on_cloud, q,
-                                 callback_group=MutuallyExclusiveCallbackGroup())
-        self.gyro_miss = 0
+        self.use_3d = bool(P('objects_3d', True))
+        self.obj3d = o3.ObjectCloud(mode=self.ground, keep_range_m=float(P('object_range_m', 30.0)))
+        self.promoter = o3.Promoter(window=int(P('promote_window', 3)))
+        ns = self.ns
+        self.inputs_cg, self.cloud_cg, self.subs = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup(), []
+        self.subscribe_inputs()
+        # a restarted mapper's subscriptions can lose their zenoh route when the old process's endpoints
+        # retire after the new ones announced: scans stop while the twin keeps publishing
+        self.t_cloud = time.time()
+        self.create_timer(5.0, self.watch_inputs, callback_group=MutuallyExclusiveCallbackGroup())
+        self.gyro_miss, self.dup_scans = 0, 0
+        self.unlevelled, self.t_imu, self.imu_stamp = 0, 0.0, None
+        self.up, self.t_up, self.t_up0, self.up_hist = None, 0.0, 0.0, []
+        self.up_gain = float(P('imu_up_gain', 0.1))
         self.elev_pub = self.create_publisher(Image, f'{ns}/map/elevation', 1)
         self.pose_pub = self.create_publisher(PoseStamped, f'{ns}/slam/pose', 10)
         self.grid_pub = self.create_publisher(OccupancyGrid, f'{ns}/map/occupancy', 1)
@@ -185,32 +194,82 @@ class Mapper(Node):
         self.tfb = TransformBroadcaster(self)
         self.base_frame = f"{ns.strip('/')}/slam_base_link"
         self.save_req, self.n_maps, self.last_stamp = None, 0, None
+        self.integrated_t, self.map_t = None, None
+        # Three paces. The worker integrates keyframes and leaves a copy of the grids (map_snap) after each one.
+        # publish_ground sends that copy at map_rate_hz whatever else is going on: a rover that is moving plans
+        # and brakes on it. publish_scene (buildings, objects, frontiers, markers) is slower work and waits for
+        # the keyframe queue, at most scene_max_s. Before this split one loop did all three and published nothing
+        # with three keyframes queued, so the ground map stopped for 10-15 s whenever the rover drove.
+        self.map_rate = float(P('map_rate_hz', 2.0))
+        self.scene_s, self.scene_max_s = float(P('scene_s', 2.0)), float(P('scene_max_s', 10.0))
+        self.kf_put = self.kf_done = 0     # keyframes queued (scan callback) and finished (worker)
+        self.ready = None                  # (stamp s, kf_put) of the newest levelled scan, set after any queueing
+        self.map_snap = None               # {'L', 'E', 't', 'done', 'pose'}: grids as of kf_done keyframes
+        self.scene_lock = threading.Lock()
+        self.obj_lock = threading.Lock()   # obj3d and Hz: the worker writes them, find_objects reads them
+        self.cost, self.cost_lock = {}, threading.Lock()
+        self.t_pose_pub, self.pose_gap, self.t_log = None, 0.0, 0.0
         self.create_subscription(String, f'{ns}/map/save', lambda m: setattr(self, 'save_req', m.data), 1)
         threading.Thread(target=self.worker, daemon=True).start()
-        self.get_logger().info(f'{len(self.prior)} prior objects; grid {self.n}x{self.n} at {self.res} m')
+        threading.Thread(target=self.ground_loop, daemon=True).start()
+        threading.Thread(target=self.scene_loop, daemon=True).start()
+        self.get_logger().info(f'{len(self.prior)} prior objects; grid {self.n}x{self.n} at {self.res} m; '
+                               f'ground map at {self.map_rate:g} Hz')
+
+    @contextmanager
+    def timed(self, name):
+        t = time.perf_counter()
+        try:
+            yield
+        finally:
+            d = time.perf_counter() - t
+            with self.cost_lock:
+                c = self.cost.setdefault(name, [0, 0.0, 0.0])
+                c[0] += 1; c[1] += d; c[2] = max(c[2], d)
+
+    def cost_report(self):
+        """'name mean/max ms xN' for each timed step since the last report."""
+        with self.cost_lock:
+            cost, self.cost = self.cost, {}
+            gap, self.pose_gap = self.pose_gap, 0.0
+        return (', '.join(f'{k} {1e3 * c[1] / c[0]:.0f}/{1e3 * c[2]:.0f} ms x{c[0]}' for k, c in sorted(cost.items()))
+                + f', longest wait between poses {gap:.2f} s')
+
+    def snapshot(self):
+        if self.est is None or not self.kfs:
+            self.map_snap = {'L': None, 'E': None, 't': None, 'done': self.kf_done, 'pose': None}
+            return
+        p = self.est.atPose2(len(self.kfs) - 1)
+        self.map_snap = {'L': self.L.copy(), 'E': self.E.copy(), 't': self.integrated_t, 'done': self.kf_done,
+                         'pose': (p.x(), p.y(), p.theta())}
 
     def worker(self):
-        last_maps = time.time()
         while rclpy.ok():
             try:
                 t, odom, body, zb, fix = self.kf_q.get(timeout=0.5)
-                if not self.kfs:
-                    self.init_graph(t, odom, body, zb, fix)
-                else:
-                    self.add_keyframe(t, odom, body, zb, self.kfs[-1]['odom'].between(odom), fix)
-                if self.kfs:
-                    self.snap = (self.est.atPose2(len(self.kfs) - 1), self.kfs[-1]['odom'])
             except queue.Empty:
-                pass
-            except Exception as e:
-                self.get_logger().error(f'worker: {e!r}')
-            if (time.time() - last_maps > 2.0 and self.kf_q.qsize() < 3) or self.save_req:
-                last_maps = time.time()
+                t = None
+            if t is not None:
                 try:
-                    self.publish_maps()
+                    with self.timed('keyframe'):
+                        if not self.kfs:
+                            self.init_graph(t, odom, body, zb, fix)
+                        else:
+                            self.add_keyframe(t, odom, body, zb, self.kfs[-1]['odom'].between(odom), fix)
+                    if self.kfs:
+                        self.snap = (self.est.atPose2(len(self.kfs) - 1), self.kfs[-1]['odom'])
+                        if math.isfinite(zb):
+                            self.integrated_t = t
                 except Exception as e:
-                    self.get_logger().error(f'maps: {e!r}')
+                    self.get_logger().error(f'worker: {e!r}')
+                # counted whether or not it worked: a keyframe that failed is not going to be integrated later
+                self.kf_done += 1
+                self.snapshot()
             if self.save_req and self.est is not None:
+                try:
+                    self.publish_scene(cloud=True)   # a save writes the objects and frontiers of the map it saves
+                except Exception as e:
+                    self.get_logger().error(f'scene: {e!r}')
                 d, self.save_req = self.save_req, None
                 try:
                     here = self.est.atPose2(len(self.kfs) - 1)
@@ -224,10 +283,56 @@ class Mapper(Node):
                 except Exception as e:
                     self.get_logger().error(f'save: {e!r}')
 
+    def ground_loop(self):
+        """Occupancy and elevation at map_rate_hz, from the worker's latest copy."""
+        period = 1.0 / max(self.map_rate, 0.1)
+        while rclpy.ok():
+            t = time.monotonic()
+            try:
+                with self.timed('ground map'):
+                    self.publish_ground()
+            except Exception as e:
+                self.get_logger().error(f'ground map: {e!r}')
+            time.sleep(max(0.05, period - (time.monotonic() - t)))
+
+    def scene_loop(self):
+        """Buildings, objects, frontiers and the displays: every scene_s when no keyframe is waiting, and
+        at least every scene_max_s when there always is one."""
+        last = time.monotonic()
+        while rclpy.ok():
+            time.sleep(0.2)
+            since = time.monotonic() - last
+            if since < self.scene_s or (self.kf_put > self.kf_done and since < self.scene_max_s):
+                continue
+            last = time.monotonic()
+            try:
+                self.publish_scene()
+            except Exception as e:
+                self.get_logger().error(f'scene: {e!r}')
+
     def kf_poses(self):
         return [(p.x(), p.y(), p.theta()) for p in (self.est.atPose2(i) for i in range(len(self.kfs)))]
 
     # ---------------- inputs
+    def subscribe_inputs(self):
+        for s in self.subs:
+            self.destroy_subscription(s)
+        ns = self.ns
+        # IMU and GPS on their own thread with deep queues: a scan's ICP takes longer than five IMU samples,
+        # and a scan needs the gyro samples up to its own stamp before it can be registered
+        deep = lambda n: QoSProfile(depth=n, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.subs = [
+            self.create_subscription(Imu, f'{ns}/mavros/imu/data_raw', self.on_imu, deep(500), callback_group=self.inputs_cg),
+            self.create_subscription(NavSatFix, f'{ns}/mavros/global_position/raw/fix', self.on_fix, deep(100), callback_group=self.inputs_cg),
+            self.create_subscription(PointCloud2, f'{ns}/velodyne_points', self.on_cloud, qos_profile_sensor_data,
+                                     callback_group=self.cloud_cg)]
+
+    def watch_inputs(self):
+        if time.time() - self.t_cloud > 15.0:
+            self.get_logger().warning(f'no scan for {time.time() - self.t_cloud:.0f} s: re-creating the input subscriptions')
+            self.subscribe_inputs()
+            self.t_cloud = time.time()
+
     def on_fix(self, m):
         if m.status.status < 0 or not math.isfinite(m.latitude):
             return
@@ -244,31 +349,69 @@ class Mapper(Node):
         return f if abs(f[0] - t) < 0.3 else None
 
     def on_imu(self, m):
+        t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         a = m.linear_acceleration
+        w = m.angular_velocity
+        if ((self.imu_stamp is not None and t <= self.imu_stamp)
+                or not all(map(math.isfinite, (a.x, a.y, a.z, w.x, w.y, w.z)))):
+            return
+        self.imu_stamp, self.t_imu = t, time.time()
         if self.R0 is None:
             self.acc = (self.acc + [(a.x, a.y, a.z)])[-50:]
-        t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-        w = m.angular_velocity
         self.gyro.append((t, w.x, w.y, w.z))
         if len(self.gyro) > 1000:
             del self.gyro[:200]
         self.acc_hist.append((t, a.x, a.y, a.z))
         if len(self.acc_hist) > 1000:
             del self.acc_hist[:200]
+        self.track_up(t, (w.x, w.y, w.z), (a.x, a.y, a.z))
+
+    def track_up(self, t, w, a):
+        """Gravity's direction in the body frame: the gyro carries it through starts, stops and turns, and the
+        accelerometer pulls it back (time constant 1/imu_up_gain s, 0.5 s for the first 3 s) only while it reads
+        close to 1 g. The accelerometer's mean alone tilts by the rover's own acceleration: on a badger drive
+        its 1 s mean was 3.3 deg off at p90 and 7.8 at p99 (1.4-3.4 m of height at the 25 m the elevation map
+        reaches); this was 0.8 / 1.2."""
+        a = np.asarray(a, float)
+        n = float(np.linalg.norm(a))
+        if self.up is None or not 0.0 < t - self.t_up < 0.5:
+            self.t_up = t
+            if 8.0 < n < 11.6:
+                self.up, self.t_up0 = a / n, t
+            return
+        dt, self.t_up = t - self.t_up, t
+        u = self.up - np.cross(w, self.up) * dt     # a world-fixed direction seen from a body turning at w
+        if abs(n - 9.81) < 0.5:
+            g = 2.0 if t - self.t_up0 < 3.0 else self.up_gain
+            u = u + min(g * dt, 1.0) * (a / n - u)
+        self.up = u / np.linalg.norm(u)
+        self.up_hist.append((t, *self.up))
+        if len(self.up_hist) > 1000:
+            del self.up_hist[:200]
+
+    def up_at(self, t):
+        for s in reversed(list(self.up_hist)):
+            if s[0] <= t + 0.05:
+                return np.array(s[1:]) if t - s[0] < 0.1 else None
+        return None
 
     def levelled(self, T, pts, t):
         """Body points rotated into the gravity-levelled, heading-aligned frame, and the body's height.
-        Tilt from the accelerometer over the last second (at 1 m/s on a 2.6 m turn the centripetal part
-        is ~2 deg); KISS-ICP's attitude only without an IMU."""
-        a = [s[1:] for s in list(self.acc_hist) if t - 1.0 <= s[0] <= t + 0.05]
-        if len(a) >= 10:
-            Rlev = level_from(np.mean(a, axis=0))
+        Tilt from track_up at the scan's time; KISS-ICP's attitude only without an IMU, and then the height is
+        NaN: such a keyframe still maps obstacles but stays out of the elevation map (a degree of tilt is
+        0.2 m at 12 m, which made flat ground read rough after badger's IMU stopped arriving)."""
+        u = self.up_at(t)
+        zb = float((self.R0 @ T[:3, 3])[2])
+        if u is not None:
+            Rlev = level_from(u)
         else:
             Rw = self.R0 @ T[:3, :3]
             psi = math.atan2(Rw[1, 0], Rw[0, 0])
             c, s = math.cos(psi), math.sin(psi)
             Rlev = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]) @ Rw
-        return voxel_down(pts + self.lidar_xyz, 0.3) @ Rlev.T, float((self.R0 @ T[:3, 3])[2])
+            zb = float('nan')
+            self.unlevelled += 1
+        return voxel_down(pts + self.lidar_xyz, 0.3) @ Rlev.T, zb
 
     def register(self, pts, Rg):
         """KissICP.register_frame (kiss_icp 1.x), with ICP's rotation held to the gyro's (Rg, None without)
@@ -295,11 +438,21 @@ class Mapper(Node):
         k.last_pose = new
 
     def on_cloud(self, m):
+        with self.timed('scan'):
+            self.scan(m)
+
+    def scan(self, m):
+        self.t_cloud = time.time()
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         if self.last_stamp is not None and t < self.last_stamp.sec + self.last_stamp.nanosec * 1e-9 - 2.0:
             # a simulation reset puts the rover back at its spawn: start over rather than graft a new run on
             self.get_logger().warning('scan stamps went back (simulation reset); exiting to start a fresh map')
             os._exit(3)
+        if self.last_stamp is not None and t <= self.last_stamp.sec + self.last_stamp.nanosec * 1e-9:
+            # a bridge with more than one route delivers each scan more than once; ICP would read the
+            # repeat as a stop and replay that in its velocity
+            self.dup_scans += 1
+            return
         self.last_stamp = m.header.stamp
         if self.R0 is None:
             # odometry starts once the IMU has said which way is up (or after 5 s without one)
@@ -338,6 +491,7 @@ class Mapper(Node):
         if not self.kfs:
             if self.kf_q.empty() and fix is not None:
                 self.kf_q.put((t, odom, *self.levelled(T, pts, t), fix))
+                self.kf_put += 1
                 self.queued_odom, self.queued_t, self.queued_fix = odom, t, fix
             return
         d = self.queued_odom.between(odom)
@@ -349,12 +503,22 @@ class Mapper(Node):
                 or (len(self.kfs) + self.kf_q.qsize() < 5 and t - self.queued_t >= 1.0)):
             # the fix is taken here: the worker can lag the scans by longer than the fix buffer holds
             self.kf_q.put((t, odom, *self.levelled(T, pts, t), fix))
+            self.kf_put += 1
             self.queued_odom, self.queued_t = odom, t
             if fix is not None:
                 self.queued_fix = fix
         snap = self.snap
         if snap is not None:
             self.publish_pose(m.header.stamp, snap[0].compose(snap[1].between(odom)))
+            now = time.monotonic()
+            if self.t_pose_pub is not None:
+                self.pose_gap = max(self.pose_gap, now - self.t_pose_pub)
+            self.t_pose_pub = now
+        # Set after any queue insertion, with the number queued so far: once the worker has finished that
+        # many keyframes, all map work up to this scan is complete, including when the rover is stationary
+        # and no new keyframe is needed.
+        if self.up_at(t) is not None:
+            self.ready = (t, self.kf_put)
 
     # ---------------- graph
     def init_graph(self, t, odom, body, zb, f):
@@ -517,7 +681,10 @@ class Mapper(Node):
 
     def integrate_elevation(self, body, x, y, th, zb):
         """Lowest return per cell within elevation_range_m; a cell keeps the value from its nearest look
-        (rings thin out with range), refreshed by any look not much farther away."""
+        (rings thin out with range), refreshed by any look not much farther away. Not from a keyframe
+        levelled without the accelerometer (zb NaN)."""
+        if not math.isfinite(zb):
+            return
         rng = np.hypot(body[:, 0], body[:, 1])
         sel = rng < self.elev_range
         if not sel.any():
@@ -540,8 +707,14 @@ class Mapper(Node):
         Er[upd] = np.minimum(Er[upd], rmin[upd])
 
     def integrate(self, body, pose, zb=0.0):
+        with self.obj_lock:
+            self.integrate_locked(body, pose, zb)
+
+    def integrate_locked(self, body, pose, zb=0.0):
         x, y, th = pose.x(), pose.y(), pose.theta()
         self.integrate_elevation(body, x, y, th, zb)
+        if self.use_3d:
+            self.obj3d.add(body, x, y, th, self.lidar_xyz[:2])
         z = body[:, 2] if self.ground == 'plane' else self.above_local_ground(body)
         keep = z < 6.0
         body, z = body[keep], z[keep]
@@ -583,12 +756,16 @@ class Mapper(Node):
         np.clip(self.L, L_MIN, L_MAX, out=self.L)
 
     def rebuild(self):
-        self.L[:] = 0; self.Hz[:] = 0; self.E[:] = np.nan; self.Er[:] = np.inf
-        for i, kf in enumerate(self.kfs):
-            p = self.est.atPose2(i)
-            self.integrate(kf['pts'], p, kf['zb'])
-            kf['used'] = (p.x(), p.y())
-        self.last_rebuild = len(self.kfs)
+        # one hold of the lock: find_objects must not read a half-rebuilt map (the ground map is safe, it is
+        # published from the copy taken after the keyframe)
+        with self.timed('rebuild'), self.obj_lock:
+            self.L[:] = 0; self.Hz[:] = 0; self.E[:] = np.nan; self.Er[:] = np.inf
+            self.obj3d.reset()
+            for i, kf in enumerate(self.kfs):
+                p = self.est.atPose2(i)
+                self.integrate_locked(kf['pts'], p, kf['zb'])
+                kf['used'] = (p.x(), p.y())
+            self.last_rebuild = len(self.kfs)
 
     # ---------------- semantics
     def band_cells(self, b, shift=(0.0, 0.0), lo_d=-0.6, hi_d=0.6):
@@ -653,12 +830,28 @@ class Mapper(Node):
 
     def find_objects(self, occ):
         mask = occ.copy()
+        low = None
+        cap = np.full(occ.shape, np.inf, np.float32)     # heights above this are a known crown's
+        if self.use_3d:
+            try:
+                low = self.obj3d.low_cells(self.n, self.o, self.res)
+            except Exception as e:
+                self.get_logger().error(f'objects3d: {e!r}')
         for b in self.prior:
             if not b['bldg']:
                 # a known tree, shrub or car: its footprint and a little slack are explained already
+                if low is not None and float(b['size'][2]) < 0.5:
+                    continue                             # flat (a pool): whatever stands on it is new
                 band = self.band_cells(b, lo_d=-1e9, hi_d=0.8)
-                if band is not None:
-                    mask[band] = False
+                if band is None:
+                    continue
+                if low is not None and b.get('category') == 'tree':
+                    # a crown explains its trunk and what is up in it, not a car parked under it
+                    cap[band] = 2.2
+                    cx, cy = self.o + (band[1] + 0.5) * self.res, self.o + (band[0] + 0.5) * self.res
+                    under = low[band] & (np.hypot(cx - b['c'][0], cy - b['c'][1]) > 1.2)
+                    band = (band[0][~under], band[1][~under])
+                mask[band] = False
                 continue
             st = self.bstate.get(b['id'], {})
             shift = (st.get('shift_e', 0.0), st.get('shift_n', 0.0)) if st.get('state') == 'shifted' else (0.0, 0.0)
@@ -671,6 +864,12 @@ class Mapper(Node):
                     tall = self.Hz[near] > 4.0
                     mask[near[0][tall], near[1][tall]] = False
         lab, n = ndimage.label(ndimage.binary_closing(mask, np.ones((3, 3))), np.ones((3, 3)))
+        feats = {}
+        if self.use_3d:
+            try:
+                feats = self.obj3d.describe(lab, self.o, self.res, cap)
+            except Exception as e:                       # the footprint rules still label the objects
+                self.get_logger().error(f'objects3d: {e!r}')
         objs = []
         for i in range(1, n + 1):
             ys, xs = np.nonzero(lab == i)
@@ -686,9 +885,16 @@ class Mapper(Node):
             if L_ > 25:
                 continue
             p_ex = float(np.mean(1 / (1 + np.exp(-self.L[ys, xs]))))
-            objs.append({'center': [round(float(c[0]), 2), round(float(c[1]), 2)], 'length': round(L_, 2), 'width': round(W_, 2),
-                         'height': round(h, 2), 'yaw': round(math.atan2(ax[1], ax[0]), 3), 'cells': int(len(xs)),
-                         'p_exists': round(p_ex, 3), 'category': self.classify_object(L_, W_, h)})
+            o = {'center': [round(float(c[0]), 2), round(float(c[1]), 2)], 'length': round(L_, 2), 'width': round(W_, 2),
+                 'height': round(h, 2), 'yaw': round(math.atan2(ax[1], ax[0]), 3), 'cells': int(len(xs)),
+                 'p_exists': round(p_ex, 3), 'category': self.classify_object(L_, W_, h)}
+            f = feats.get(i)
+            if f:
+                o.update(category_2d=o['category'], height=f['top'], top=f['top'], bands=f['bands'], looks=f['looks'],
+                         trunk=f['trunk'], category=o3.classify(L_, W_, f['top'], f['bands'], f['trunk']))
+                if o['category'] == 'tree' and f['trunk']:
+                    o['center'] = [f['trunk']['e'], f['trunk']['n']]      # the trunk, not the crown's footprint
+            objs.append(o)
         prev = list(self.objects)
         for o in objs:
             m = min(prev, key=lambda q: math.dist(q['center'], o['center']), default=None)
@@ -698,6 +904,8 @@ class Mapper(Node):
             else:
                 o['id'], o['first_seen'] = f'obj_{self.next_id}', round(time.time() - self.t0, 1)
                 self.next_id += 1
+        if feats:
+            self.promoter.update(objs)
         self.objects = objs
 
     def find_frontiers(self, free, unknown):
@@ -726,51 +934,84 @@ class Mapper(Node):
         tf.transform.rotation = m.pose.orientation
         self.tfb.sendTransform(tf)
 
-    def publish_maps(self):
-        if self.est is None:
+    def publish_ground(self):
+        """Occupancy, elevation and the local costmap, stamped with how far the map work has got: the newest
+        levelled scan once every keyframe queued up to it is in the copy, else the last keyframe integrated."""
+        snap, ready = self.map_snap, self.ready
+        if snap is None or snap['L'] is None:
             return
-        occ, free = self.L > 0.85, self.L < -0.85
-        known = occ | free
-        k = len(self.kfs) - 1
-        cur = self.est.atPose2(k)
-        here = np.array([cur.x(), cur.y()])
-        self.bstate = self.buildings_state(occ, known, here)
-        self.find_objects(occ)
-        self.find_frontiers(free, ~known)
-        stamp = self.last_stamp or self.get_clock().now().to_msg()     # sensor (sim) time, like slam/pose
-        self.grid_pub.publish(so.grid_msg(so.occupancy_values(self.L), self.res, self.o, self.o, stamp))
+        watermark = ready[0] if ready is not None and snap['done'] >= ready[1] else snap['t']
+        if watermark is not None:
+            self.map_t = max(watermark, self.map_t if self.map_t is not None else watermark)
+        if self.map_t is None:
+            return  # do not publish occupancy/elevation as current without usable ground data
+        stamp = Time(nanoseconds=round(self.map_t * 1e9)).to_msg()
+        L = snap['L']
+        self.grid_pub.publish(so.grid_msg(so.occupancy_values(L), self.res, self.o, self.o, stamp))
         em = Image()
         em.header.stamp, em.header.frame_id = stamp, 'map'
         em.height = em.width = self.n
         em.encoding, em.step = '32FC1', self.n * 4
-        em.data = self.E.astype(np.float32).tobytes()
+        em.data = snap['E'].astype(np.float32).tobytes()
         self.elev_pub.publish(em)
-        lc, lx, ly = so.local_costmap(self.L, self.res, self.o, here)
+        lc, lx, ly = so.local_costmap(L, self.res, self.o, np.array(snap['pose'][:2]))
         self.local_pub.publish(so.grid_msg(lc, self.res, lx, ly, stamp))
+
+    def publish_scene(self, cloud=False):
+        with self.scene_lock:
+            self.publish_scene_locked(cloud)
+
+    def publish_scene_locked(self, cloud):
+        snap = self.map_snap
+        if snap is None or snap['L'] is None or self.map_t is None:
+            return
+        L = snap['L']
+        occ, free = L > 0.85, L < -0.85
+        known = occ | free
+        here = np.array(snap['pose'][:2])
+        cur = gtsam.Pose2(*snap['pose'])
+        with self.timed('buildings'):
+            self.bstate = self.buildings_state(occ, known, here)
+        with self.timed('frontiers'):
+            self.find_frontiers(free, ~known)
+        with self.timed('objects'), self.obj_lock:   # holds the worker off the object cloud while it reads it
+            self.find_objects(self.L > 0.85)
+        stamp = Time(nanoseconds=round(self.map_t * 1e9)).to_msg()
         self.marker_pub.publish(so.markers(self.prior, self.bstate, self.objects, self.frontiers, stamp))
         poses = self.kf_poses()
         self.path_pub.publish(so.path_msg(poses, stamp))
         self.n_maps += 1
-        if self.n_maps % 5 == 1 or self.save_req:
-            self.cloud_pub.publish(so.cloud_msg(so.world_cloud(self.kfs, poses), stamp))
+        if self.n_maps % 5 == 1 or cloud:
+            with self.timed('cloud'):
+                self.cloud_pub.publish(so.cloud_msg(so.world_cloud(self.kfs[:len(poses)], poses), stamp))
         doc = {'pose': {'e': round(cur.x(), 2), 'n': round(cur.y(), 2), 'yaw_enu_deg': round(math.degrees(cur.theta()), 1)},
                'keyframes': len(self.kfs), 'factors': self.counts, 'align': self.align_last,
                'known_m2': round(float(known.sum()) * self.res ** 2, 1), 'buildings': self.bstate,
-               'objects': self.objects, 'frontiers': self.frontiers}
+               'objects': self.objects, 'frontiers': self.frontiers,
+               'imu_age_s': round(time.time() - self.t_imu, 1) if self.t_imu else None,
+               'unlevelled_keyframes': self.unlevelled}
         self.obj_pub.publish(String(data=json.dumps(doc)))
-        self.status_pub.publish(String(data=json.dumps({k: doc[k] for k in ('pose', 'keyframes', 'factors', 'align', 'known_m2')})))
-        if int(time.time() - self.t0) % 10 < 2:
+        self.status_pub.publish(String(data=json.dumps({k: doc[k] for k in ('pose', 'keyframes', 'factors', 'align', 'known_m2',
+                                                                            'imu_age_s', 'unlevelled_keyframes')})))
+        if self.t_imu and time.time() - self.t_imu > 2.0 and int(time.time() - self.t0) % 10 < 2:
+            self.get_logger().error(f'no IMU for {time.time() - self.t_imu:.0f} s: keyframes are levelled by lidar '
+                                    f'odometry and kept out of the elevation map ({self.unlevelled} so far)')
+        if time.time() - self.t_log >= 10.0:
+            self.t_log = time.time()
             states = {}
             for v in self.bstate.values():
                 states[v['state']] = states.get(v['state'], 0) + 1
-            self.get_logger().info(f"scans {self.scans} kf {len(self.kfs)} queued {self.kf_q.qsize()} factors {self.counts} known {doc['known_m2']} m2 buildings {states} "
+            self.get_logger().info(f"scans {self.scans} kf {len(self.kfs)} queued {self.kf_put - self.kf_done} factors {self.counts} known {doc['known_m2']} m2 buildings {states} "
                                    f"objects {len(self.objects)} frontiers {len(self.frontiers)} align {self.align_last}"
                                    + (f" icp-gyro yaw p50/max {np.median(self.gyro_dev):.2f}/{max(self.gyro_dev):.2f} deg, "
                                       f"gyro kept {np.mean(np.radians(self.gyro_dev) > self.icp_rot_gate):.0%}"
                                       if self.gyro_dev else '')
                                    + f" gyro missing for {self.gyro_miss} scans"
+                                   + (f", {self.unlevelled} keyframes unlevelled (no accelerometer)" if self.unlevelled else '')
+                                   + (f", {self.dup_scans} repeated scans dropped" if self.dup_scans else '')
                                    + (" icp sigma/correction/points p50 %.3f m / %.3f m / %d" %
-                                      tuple(np.median(np.array(self.icp_stats), axis=0)) if self.icp_stats else ''))
+                                      tuple(np.median(np.array(self.icp_stats), axis=0)) if self.icp_stats else '')
+                                   + '; ' + self.cost_report())
 
 
 def main():

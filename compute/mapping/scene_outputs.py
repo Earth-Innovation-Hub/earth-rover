@@ -9,6 +9,7 @@ Semantics    visualization_msgs/MarkerArray: prior buildings by state (confirmed
 On disk      map_server pair (global.pgm + global.yaml, local.pgm + local.yaml), map_cloud.ply,
              trajectory.csv, scene_graph.json (map, buildings, objects, frontiers and their relations)"""
 import json, math, os
+from array import array
 
 import numpy as np
 from geometry_msgs.msg import Point, PoseStamped
@@ -45,7 +46,8 @@ def grid_msg(values, res, ox, oy, stamp, frame='map'):
     g.info.resolution, g.info.height, g.info.width = float(res), values.shape[0], values.shape[1]
     g.info.origin.position.x, g.info.origin.position.y = float(ox), float(oy)
     g.info.origin.orientation.w = 1.0
-    g.data = values.ravel().tolist()
+    # an array('b') goes into the message as it is; a list is checked element by element (tens of ms a map)
+    g.data = array('b', np.ascontiguousarray(values, np.int8).tobytes())
     return g
 
 
@@ -237,4 +239,11 @@ def save_all(d, L, res, o, here, kfs, poses, prior, bstate, objects, frontiers, 
             f.write(f"{kf['stamp']:.3f},{x:.3f},{y:.3f},{th:.4f}\n")
     with open(os.path.join(d, 'scene_graph.json'), 'w') as f:
         json.dump(scene_graph(prior, bstate, objects, frontiers, poses, known_m2), f, indent=1)
+    # every keyframe's levelled body points with its optimised pose: enough to rebuild the map offline
+    if kfs:
+        np.savez_compressed(os.path.join(d, 'keyframes.npz'),
+                            pts=np.vstack([kf['pts'] for kf in kfs]).astype(np.float32),
+                            offsets=np.cumsum([0] + [len(kf['pts']) for kf in kfs]),
+                            stamps=np.array([kf['stamp'] for kf in kfs]), zb=np.array([kf['zb'] for kf in kfs]),
+                            poses=np.array(poses, float))
     return {'dir': d, 'cloud_points': int(len(pts)), 'keyframes': len(poses)}
