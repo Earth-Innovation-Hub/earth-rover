@@ -112,6 +112,7 @@ class Explorer(Node):
             # 20 deg static: badger1 rolled over at 11-15 deg of static margin, driving at 1.2 m/s onto a mound
             speed=float(P('plan_speed', 1.2)), margin_min=math.radians(float(P('tip_margin_min_deg', 20.0))),
             pitch_max=math.radians(float(P('pitch_max_deg', 20.0))),
+            gravity=float(P('gravity', 9.81)),
             # over the first escape_m the map is what the lidar saw from farther off (it cannot see the ground
             # within ~5 m), so poses there need only this, or the margin the IMU measures now less 3 deg
             escape_min=math.radians(float(P('escape_margin_min_deg', 12.0))),
@@ -232,7 +233,9 @@ class Explorer(Node):
         self.base, self.k = int(time.time()) % 100000 * 100, 0
         self.driven, self.last_xy = 0.0, None
         self.session, self.mode, self.result = None, 'explore', None
-        self.home = self.target = (0.0, 0.0)  # where a session ends: home, a goal point, or None (stay put)
+        # where a session ends: home, a goal point, or None (stay put). Home and the centre of the explore
+        # radius are the map origin unless set (a map frame that is not centred on the rover's start)
+        self.home = self.target = tuple(float(v) for v in P('home', [0.0, 0.0]))
         self.focus, self.object_id, self.arrive_r = None, None, 3.0
         self.reset_session()
         self.state, self.t0 = ('standby' if self.service else 'waiting'), None
@@ -472,7 +475,7 @@ class Explorer(Node):
             else:
                 self.target = (float(c['e']), float(c['n']))
                 self.arrive_r = float(c.get('arrive_radius_m') or 3.0)
-            self.max_r = max(self.max_r, math.hypot(*self.target) + 10.0)
+            self.max_r = max(self.max_r, math.dist(self.target, self.home) + 10.0)
             what = f'navigate to {self.object_id or ""} ({self.target[0]:.1f}, {self.target[1]:.1f})'
         self.get_logger().info(f'session {sid}: {what}')
 
@@ -645,7 +648,7 @@ class Explorer(Node):
             dx, dy = cx - c[0], cy - c[1]
             occ |= (np.abs(dx * co - dy * si) < hx) & (np.abs(dx * si + dy * co) < hy)
         # max_radius_m bounds the goals; the rover may drive a little past it on the way
-        occ |= np.hypot(cx, cy) > self.max_r + 10.0
+        occ |= np.hypot(cx - self.home[0], cy - self.home[1]) > self.max_r + 10.0
         # cell centre to the nearest obstacle cell's edge
         org = ox, oy
         raw = self.raw_elevation(e, h, w, H, W, f) if self.use_terrain else None
@@ -720,7 +723,7 @@ class Explorer(Node):
         out, outside = [], []
         for f in (self.doc or {}).get('frontiers', []):
             c = tuple(f['center'])
-            if f['cells'] < self.min_cells or math.hypot(*c) > self.max_r:
+            if f['cells'] < self.min_cells or math.dist(c, self.home) > self.max_r:
                 continue
             if any(math.dist(c, q) < 4.0 for q in self.dropped + self.visited):
                 continue

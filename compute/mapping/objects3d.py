@@ -205,8 +205,9 @@ class ObjectCloud:
         out = np.zeros(n * n, np.int32)
         if len(P):
             s = (P[:, 2] >= lo) & (P[:, 2] < hi)
-            cx = np.floor((P[s, 0] - origin) / res).astype(np.int64)
-            cy = np.floor((P[s, 1] - origin) / res).astype(np.int64)
+            ox, oy = np.broadcast_to(np.asarray(origin, float), (2,))
+            cx = np.floor((P[s, 0] - ox) / res).astype(np.int64)
+            cy = np.floor((P[s, 1] - oy) / res).astype(np.int64)
             ok = (cx >= 0) & (cx < n) & (cy >= 0) & (cy < n)
             np.add.at(out, cy[ok] * n + cx[ok], 1)
         return out.reshape(n, n) >= min_points
@@ -219,8 +220,9 @@ class ObjectCloud:
             return {}
         n = lab.shape[0]
         grown = ndimage.grey_dilation(lab, size=(3, 3))          # one cell of slack around each footprint
-        cx = np.floor((P[:, 0] - origin) / res).astype(np.int64)
-        cy = np.floor((P[:, 1] - origin) / res).astype(np.int64)
+        ox, oy = np.broadcast_to(np.asarray(origin, float), (2,))
+        cx = np.floor((P[:, 0] - ox) / res).astype(np.int64)
+        cy = np.floor((P[:, 1] - oy) / res).astype(np.int64)
         ok = (cx >= 0) & (cx < n) & (cy >= 0) & (cy < n)
         if cap is not None:
             inb = np.flatnonzero(ok)

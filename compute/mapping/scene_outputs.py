@@ -54,6 +54,7 @@ def grid_msg(values, res, ox, oy, stamp, frame='map'):
 def local_costmap(L, res, o, here, half=15.0, inflate=1.0, decay=1.5):
     """Window of +-half m round here; returns (cost values, origin x, origin y)."""
     n = L.shape[0]
+    o = np.broadcast_to(np.asarray(o, float), (2,))
     c = np.floor((np.asarray(here) - o) / res).astype(int)
     k = int(round(half / res))
     x0, y0 = c - k
@@ -70,7 +71,7 @@ def local_costmap(L, res, o, here, half=15.0, inflate=1.0, decay=1.5):
         infl = np.where(d <= inflate, 99, np.clip(np.round(98 * np.exp(-(d - inflate) / decay)), 0, 98)).astype(np.int16)
         cost = np.where(infl > 0, np.maximum(cost, infl), cost)
         cost[occ] = 100
-    return cost.astype(np.int8), o + x0 * res, o + y0 * res
+    return cost.astype(np.int8), o[0] + x0 * res, o[1] + y0 * res
 
 
 def path_msg(poses, stamp, frame='map'):
@@ -228,7 +229,8 @@ def write_ply(path, pts):
 
 def save_all(d, L, res, o, here, kfs, poses, prior, bstate, objects, frontiers, known_m2):
     os.makedirs(d, exist_ok=True)
-    write_pgm_yaml(os.path.join(d, 'global'), occupancy_values(L), res, o, o)
+    ox, oy = np.broadcast_to(np.asarray(o, float), (2,))
+    write_pgm_yaml(os.path.join(d, 'global'), occupancy_values(L), res, ox, oy)
     lc, lx, ly = local_costmap(L, res, o, here)
     write_pgm_yaml(os.path.join(d, 'local'), lc, res, float(lx), float(ly))
     pts = world_cloud(kfs, poses)

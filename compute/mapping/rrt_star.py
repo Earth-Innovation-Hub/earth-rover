@@ -420,7 +420,8 @@ class Terrain:
 
     def __init__(self, elev, org, res, contacts, cog, belly=(), belly_z=1e9, speed=1.0,
                  margin_min=math.radians(15), pitch_max=math.radians(20), stride=2, escape_min=None,
-                 unknown_risk=0.0, escape_hazard_m=1.0, void=None):
+                 unknown_risk=0.0, escape_hazard_m=1.0, void=None, gravity=9.81):
+        self.G = float(gravity)        # the centrifugal load scales against it: 1.62 on the Moon
         self.E, self.org, self.res = np.asarray(elev, float), (float(org[0]), float(org[1])), float(res)
         # cells the lidar should have seen ground in and did not: past a cliff's lip, or off the end of the world.
         # A pose with a contact or its centre on one fails like a pitch hazard.

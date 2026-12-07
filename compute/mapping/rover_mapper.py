@@ -36,8 +36,8 @@ ROS 2 scene outputs (scene_outputs.py): map/local (rolling costmap), map/cloud, 
 TF map -> <ns>/slam_base_link. A String on <ns>/map/save names a directory to write the map_server
 pairs, the cloud, the trajectory and the scene graph into.
 
-Parameters (params file): ns, prior (JSON from world_unknowns.py or DeepGIS), origin_lat, origin_lon,
-lidar_xyz (lidar position in the body frame, m), res, half_extent, ground (plane: heights are taken from
+Parameters (params file): ns, gps (false: no NavSatFix, start at initial_pose [x, y, yaw]), prior (JSON from world_unknowns.py or DeepGIS), origin_lat, origin_lon,
+lidar_xyz (lidar position in the body frame, m), res, half_extent, map_center ([x, y] the grid is centred on, default the origin), ground (plane: heights are taken from
 the rover's own ground plane, for flat streets; local: from the lowest return within ~1.5 m, for terrain,
 so slopes under ~11 deg are ground and steeper ones, rocks and walls are obstacles)."""
 import json, math, os, queue, threading, time
@@ -128,6 +128,13 @@ class Mapper(Node):
         self.lidar_xyz = np.array(P('lidar_xyz', [0.15, 0.0, 1.65]), float)
         self.res, half = float(P('res', 0.25)), float(P('half_extent', 60.0))
         self.gps_sigma = float(P('gps_sigma', 1.0))
+        # GPS-denied (gps:=false): no NavSatFix; the graph starts at initial_pose [x, y, yaw] (map frame,
+        # ENU, yaw from +x) held by a tight prior, and lidar + gyro odometry carry it from there
+        self.use_gps = bool(P('gps', True))
+        self.init_pose = [float(v) for v in P('initial_pose', [0.0, 0.0, 0.0])]
+        # publish_z: slam/pose z = initial_z + the body's levelled lidar-odometry climb since the first scan
+        # (0 otherwise), for estimators that need a height and have no other source
+        self.publish_z, self.init_z = bool(P('publish_z', False)), float(P('initial_z', 0.0))
         self.gps_course = bool(P('gps_course', True))
         self.ground = P('ground', 'plane')
         prior_path = P('prior', '')
@@ -135,7 +142,10 @@ class Mapper(Node):
         for b in self.prior:
             b['c'] = np.array(b['center'][:2], float); b['s'] = np.array(b['size'][:2], float)
             b['bldg'] = b.get('category') in BUILDINGS
-        self.n = int(round(2 * half / self.res)); self.o = -half
+        # the grid is centred on map_center (the map origin unless set): a map frame shared with other vehicles
+        # need not start at the rover
+        self.n = int(round(2 * half / self.res))
+        self.o = np.asarray(P('map_center', [0.0, 0.0]), float)[:2] - half
         self.L = np.zeros((self.n, self.n), np.float32)
         self.Hz = np.zeros((self.n, self.n), np.float32)
         self.elev_range = float(P('elevation_range_m', 25.0))
@@ -278,7 +288,7 @@ class Mapper(Node):
                                        round(float(((self.L > 0.85) | (self.L < -0.85)).sum()) * self.res ** 2, 1))
                     np.save(f'{d}/elevation.npy', self.E)
                     with open(f'{d}/elevation.json', 'w') as f:
-                        json.dump({'origin': [self.o, self.o], 'resolution': self.res, 'frame': 'map, gravity-levelled; NaN unknown'}, f)
+                        json.dump({'origin': [float(self.o[0]), float(self.o[1])], 'resolution': self.res, 'frame': 'map, gravity-levelled; NaN unknown'}, f)
                     self.get_logger().info(f'map saved: {info}')
                 except Exception as e:
                     self.get_logger().error(f'save: {e!r}')
@@ -323,9 +333,11 @@ class Mapper(Node):
         deep = lambda n: QoSProfile(depth=n, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.subs = [
             self.create_subscription(Imu, f'{ns}/mavros/imu/data_raw', self.on_imu, deep(500), callback_group=self.inputs_cg),
-            self.create_subscription(NavSatFix, f'{ns}/mavros/global_position/raw/fix', self.on_fix, deep(100), callback_group=self.inputs_cg),
             self.create_subscription(PointCloud2, f'{ns}/velodyne_points', self.on_cloud, qos_profile_sensor_data,
                                      callback_group=self.cloud_cg)]
+        if self.use_gps:
+            self.subs.append(self.create_subscription(NavSatFix, f'{ns}/mavros/global_position/raw/fix', self.on_fix,
+                                                      deep(100), callback_group=self.inputs_cg))
 
     def watch_inputs(self):
         if time.time() - self.t_cloud > 15.0:
@@ -489,7 +501,7 @@ class Mapper(Node):
         self.scans += 1
         fix = self.fix_at(t)
         if not self.kfs:
-            if self.kf_q.empty() and fix is not None:
+            if self.kf_q.empty() and (fix is not None or not self.use_gps):
                 self.kf_q.put((t, odom, *self.levelled(T, pts, t), fix))
                 self.kf_put += 1
                 self.queued_odom, self.queued_t, self.queued_fix = odom, t, fix
@@ -509,7 +521,12 @@ class Mapper(Node):
                 self.queued_fix = fix
         snap = self.snap
         if snap is not None:
-            self.publish_pose(m.header.stamp, snap[0].compose(snap[1].between(odom)))
+            z = 0.0
+            if self.publish_z:
+                zb = float((self.R0 @ T[:3, 3])[2])
+                self.zb0 = zb if getattr(self, 'zb0', None) is None else self.zb0   # odometry starts at the lidar
+                z = self.init_z + zb - self.zb0
+            self.publish_pose(m.header.stamp, snap[0].compose(snap[1].between(odom)), z)
             now = time.monotonic()
             if self.t_pose_pub is not None:
                 self.pose_gap = max(self.pose_gap, now - self.t_pose_pub)
@@ -522,20 +539,24 @@ class Mapper(Node):
 
     # ---------------- graph
     def init_graph(self, t, odom, body, zb, f):
-        if f is None:
+        if f is None and self.use_gps:
             return
-        _, e, n = f
-        yaw, frac = self.search_heading(body, e, n)
-        sig_yaw = math.radians(5) if frac > 0.5 else math.pi
+        if self.use_gps:
+            _, e, n = f
+            yaw, frac = self.search_heading(body, e, n)
+            sig = [self.gps_sigma, self.gps_sigma, math.radians(5) if frac > 0.5 else math.pi]
+        else:
+            e, n, yaw = self.init_pose
+            frac, sig = 0.0, [0.01, 0.01, math.radians(0.1)]
         g, v = gtsam.NonlinearFactorGraph(), gtsam.Values()
         x0 = gtsam.Pose2(e, n, yaw)
-        g.add(gtsam.PriorFactorPose2(0, x0, gtsam.noiseModel.Diagonal.Sigmas(np.array([self.gps_sigma, self.gps_sigma, sig_yaw]))))
+        g.add(gtsam.PriorFactorPose2(0, x0, gtsam.noiseModel.Diagonal.Sigmas(np.array(sig))))
         v.insert(0, x0)
         self.isam.update(g, v)
         self.est = self.isam.calculateEstimate()
-        self.kfs.append({'stamp': t, 'odom': odom, 'pts': body, 'zb': zb, 'used': (e, n), 'fix': (e, n)})
+        self.kfs.append({'stamp': t, 'odom': odom, 'pts': body, 'zb': zb, 'used': (e, n), 'fix': (e, n) if f else None})
         self.integrate(body, x0, zb)
-        self.get_logger().info(f'initialised at E {e:.1f} N {n:.1f}, heading search {math.degrees(yaw):.0f} deg (ENU), structure on map {100 * frac:.0f}%')
+        self.get_logger().info(f'initialised at E {e:.1f} N {n:.1f}{"" if self.use_gps else " (GPS-denied, given pose)"}, heading search {math.degrees(yaw):.0f} deg (ENU), structure on map {100 * frac:.0f}%')
 
     def add_keyframe(self, t, odom, body, zb, d, f):
         k = len(self.kfs)
@@ -778,7 +799,7 @@ class Mapper(Node):
         if (hi <= lo).any():
             return None
         gx, gy = np.meshgrid(np.arange(lo[0], hi[0]), np.arange(lo[1], hi[1]))
-        cx, cy = self.o + (gx + 0.5) * self.res, self.o + (gy + 0.5) * self.res
+        cx, cy = self.o[0] + (gx + 0.5) * self.res, self.o[1] + (gy + 0.5) * self.res
         c, s = math.cos(-b['yaw']), math.sin(-b['yaw'])
         dx, dy = cx - c0[0], cy - c0[1]
         lx, ly = dx * c - dy * s, dx * s + dy * c
@@ -848,7 +869,7 @@ class Mapper(Node):
                 if low is not None and b.get('category') == 'tree':
                     # a crown explains its trunk and what is up in it, not a car parked under it
                     cap[band] = 2.2
-                    cx, cy = self.o + (band[1] + 0.5) * self.res, self.o + (band[0] + 0.5) * self.res
+                    cx, cy = self.o[0] + (band[1] + 0.5) * self.res, self.o[1] + (band[0] + 0.5) * self.res
                     under = low[band] & (np.hypot(cx - b['c'][0], cy - b['c'][1]) > 1.2)
                     band = (band[0][~under], band[1][~under])
                 mask[band] = False
@@ -875,7 +896,7 @@ class Mapper(Node):
             ys, xs = np.nonzero(lab == i)
             if len(xs) < 4:
                 continue
-            pts = np.c_[self.o + (xs + 0.5) * self.res, self.o + (ys + 0.5) * self.res]
+            pts = np.c_[self.o[0] + (xs + 0.5) * self.res, self.o[1] + (ys + 0.5) * self.res]
             c = pts.mean(0)
             ev, evec = np.linalg.eigh(np.cov((pts - c).T) + 1e-6 * np.eye(2))
             ax = evec[:, 1]
@@ -917,15 +938,15 @@ class Mapper(Node):
             ys, xs = np.nonzero(lab == i)
             if len(xs) < 8:
                 continue
-            out.append({'center': [round(float(self.o + (xs.mean() + 0.5) * self.res), 2), round(float(self.o + (ys.mean() + 0.5) * self.res), 2)],
+            out.append({'center': [round(float(self.o[0] + (xs.mean() + 0.5) * self.res), 2), round(float(self.o[1] + (ys.mean() + 0.5) * self.res), 2)],
                         'cells': int(len(xs))})
         self.frontiers = sorted(out, key=lambda f: -f['cells'])[:60]
 
     # ---------------- outputs
-    def publish_pose(self, stamp, p):
+    def publish_pose(self, stamp, p, z=0.0):
         m = PoseStamped()
         m.header.stamp, m.header.frame_id = stamp, 'map'
-        m.pose.position.x, m.pose.position.y = p.x(), p.y()
+        m.pose.position.x, m.pose.position.y, m.pose.position.z = p.x(), p.y(), z
         m.pose.orientation.z, m.pose.orientation.w = math.sin(p.theta() / 2), math.cos(p.theta() / 2)
         self.pose_pub.publish(m)
         tf = TransformStamped()
@@ -947,7 +968,7 @@ class Mapper(Node):
             return  # do not publish occupancy/elevation as current without usable ground data
         stamp = Time(nanoseconds=round(self.map_t * 1e9)).to_msg()
         L = snap['L']
-        self.grid_pub.publish(so.grid_msg(so.occupancy_values(L), self.res, self.o, self.o, stamp))
+        self.grid_pub.publish(so.grid_msg(so.occupancy_values(L), self.res, self.o[0], self.o[1], stamp))
         em = Image()
         em.header.stamp, em.header.frame_id = stamp, 'map'
         em.height = em.width = self.n
