@@ -326,6 +326,7 @@ setInterval(updateRosTopics, VCS_CONFIG.update_intervals.ros_nodes);
 const cameras = {
     'left-stereo': { topic: '/stereo/left/image_raw', active: false, quality: 'medium' },
     'right-stereo': { topic: '/stereo/right/image_raw', active: false, quality: 'medium' },
+    'event-camera': { topic: '/event_camera/image', active: false, quality: 'medium' },
     'fisheye': { topic: '/camera/fisheye1/image_raw', active: false, quality: 'medium' },
     'spectrometer-plot': { topic: '/spectrometer_plot', active: false, quality: 'medium' },
     'adsb-plot': { topic: '/adsb_state_vectors_plot_2d/aircraft_plot_image', active: false, quality: 'medium' },
@@ -357,11 +358,21 @@ const widePlotQualitySettings = {
     'snapshot': '?quality=75&width=1600&height=800'
 };
 
+/* 16:9 for the event camera's 1280x720 frames */
+const eventQualitySettings = {
+    'high': '?quality=80&width=1280&height=720',
+    'medium': '?quality=60&width=640&height=360',
+    'low': '?quality=40&width=320&height=180',
+    'snapshot': '?quality=60&width=640&height=360'
+};
+
 function getCameraStreamUrl(cameraId) {
     const camera = cameras[cameraId];
     let quality;
     if (cameraId === 'landmark-vo-plot') {
         quality = widePlotQualitySettings[camera.quality] || widePlotQualitySettings['medium'];
+    } else if (cameraId === 'event-camera') {
+        quality = eventQualitySettings[camera.quality] || eventQualitySettings['medium'];
     } else if (cameraId === 'adsb-plot' || cameraId === 'adsb-glide-plot' || cameraId === 'spectrometer-plot' ||
         cameraId === 'landmark-vo-fisheye') {
         quality = squareQualitySettings[camera.quality] || squareQualitySettings['medium'];
@@ -451,6 +462,33 @@ function updateCameraButton(cameraId, isActive) {
         button.textContent = isActive ? '⏸ Pause' : '▶ Play';
     }
 }
+
+// Event camera rate. event_frame_node publishes it only while its frames are
+// being viewed, so the readout clears when the messages stop.
+const eventRateEl = document.getElementById('event-camera-rate');
+let eventRateTimeout = null;
+
+function formatEventRate(eventsPerSecond) {
+    if (eventsPerSecond >= 1e6) return (eventsPerSecond / 1e6).toFixed(1) + ' Mev/s';
+    if (eventsPerSecond >= 1e3) return (eventsPerSecond / 1e3).toFixed(1) + ' kev/s';
+    return Math.round(eventsPerSecond) + ' ev/s';
+}
+
+const eventRateListener = new ROSLIB.Topic({
+    ros: ros,
+    name: '/event_camera/event_rate',
+    messageType: 'std_msgs/Float32'
+});
+
+eventRateListener.subscribe(function(message) {
+    eventRateEl.textContent = formatEventRate(message.data);
+    eventRateEl.className = 'camera-status live';
+    clearTimeout(eventRateTimeout);
+    eventRateTimeout = setTimeout(function() {
+        eventRateEl.textContent = '-- ev/s';
+        eventRateEl.className = 'camera-status paused';
+    }, 3000);
+});
 
 // ============================================
 // UNIFIED SITUATIONAL AWARENESS MAP
