@@ -26,7 +26,10 @@ on the rig leaves its unit `activating`; plugging it in starts it. Units restart
 forever (`Restart=always`, no start limit).
 
 `er-console.target` (also at boot) runs the web console: `er-rosbridge` (:9090),
-`er-web-video` (:8080) and `er-vcs` (the Django dashboard under gunicorn, :8000).
+`er-web-video` (:8080), `er-vcs` (the Django dashboard under gunicorn, :8000) and
+`er-event-frames`, which bins the event camera's packets into 30 Hz frames on
+`/event_camera/image` for the VCS. It decodes only while a viewer is connected,
+and has nothing to show until `er-metavision` (on demand) is started.
 They bind to `VCS_BIND_ADDRESS` from `secrets.env` (default 127.0.0.1; 0.0.0.0 on
 the rover, where ufw admits those ports from the cable interface only, not wifi).
 One-time setup: `vehicle_control_station/setup_venv.sh` (no sudo) and, as root,

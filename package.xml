@@ -24,6 +24,8 @@
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>visualization_msgs</depend>
+  <depend>event_camera_codecs</depend>
+  <depend>event_camera_msgs</depend>
   <depend>launch</depend>
   <depend>launch_ros</depend>
 

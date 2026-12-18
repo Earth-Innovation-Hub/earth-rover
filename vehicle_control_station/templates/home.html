@@ -55,7 +55,7 @@
                         </div>
                     </div>
                     <div class="cameras-center">
-                        <div class="grid grid-compact cameras-spectrometer-row" style="grid-template-columns: 1fr 1fr 1fr;">
+                        <div class="grid grid-compact cameras-spectrometer-row" style="grid-template-columns: repeat(4, 1fr);">
                     <!-- Left Stereo Camera -->
                     <div class="card camera-card">
                         <h2>Left Stereo Camera</h2>
@@ -96,6 +96,28 @@
                             </div>
                         </div>
                         <div id="right-stereo-status" class="camera-status paused">Paused</div>
+                    </div>
+
+                    <!-- Event Camera: events binned into 30 Hz frames by event_frame_node -->
+                    <div class="card camera-card">
+                        <h2>Event Camera <span class="text-muted" style="font-size: 0.7em; font-weight: 400;">30 Hz bins</span></h2>
+                        <div class="camera-controls">
+                            <button class="camera-btn" onclick="toggleCamera('event-camera')">▶ Play</button>
+                            <select id="event-camera-quality" onchange="updateCameraQuality('event-camera')" style="font-size: 0.75em; padding: 4px;">
+                                <option value="medium" selected>Medium</option>
+                                <option value="high">High</option>
+                                <option value="low">Low</option>
+                                <option value="snapshot">Snapshot</option>
+                            </select>
+                        </div>
+                        <div id="event-camera-container" class="camera-container">
+                            <div class="camera-placeholder" onclick="startCamera('event-camera')">
+                                <div class="camera-placeholder-icon">⚡</div>
+                                <div>Click to Start</div>
+                            </div>
+                        </div>
+                        <div id="event-camera-status" class="camera-status paused">Paused</div>
+                        <div id="event-camera-rate" class="camera-status paused" style="left: auto; right: 10px;" title="Events per second going into the frames">-- ev/s</div>
                     </div>
                     
                     <!-- Spectrometer -->
@@ -425,7 +447,7 @@
     </script>
     
     <!-- JavaScript -->
-    <script src="/static/vehicle-control-station/vcs-app.js?v=2"></script>
+    <script src="/static/vehicle-control-station/vcs-app.js?v=3"></script>
 </body>
 </html>
 

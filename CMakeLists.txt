@@ -21,6 +21,8 @@ find_package(mavros REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(event_camera_codecs REQUIRED)
+find_package(event_camera_msgs REQUIRED)
 
 # Include directories
 include_directories(include)
@@ -39,8 +41,20 @@ ament_target_dependencies(vehicle_interface_node
   tf2_ros
 )
 
+# Event camera: bins event packets into 30 Hz frames for the VCS
+add_executable(event_frame_node src/event_frame_node.cpp)
+ament_target_dependencies(event_frame_node
+  rclcpp
+  sensor_msgs
+  std_msgs
+  event_camera_codecs
+  event_camera_msgs
+)
+# The decoder is inlined per event; keep it optimized whatever the build type.
+target_compile_options(event_frame_node PRIVATE -O2)
+
 # Install targets
-install(TARGETS vehicle_interface_node
+install(TARGETS vehicle_interface_node event_frame_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

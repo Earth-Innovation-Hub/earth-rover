@@ -151,6 +151,13 @@ services:
     exec: 'exec ros2 run web_video_server web_video_server --ros-args -p address:=${VCS_BIND_ADDRESS:-127.0.0.1} -p port:=8080'
     description: HTTP MJPEG server for camera image topics.
 
+  - id: event-frames
+    name: Event Camera Frames
+    tier: 3
+    target: console
+    exec: 'exec ros2 run deepgis_vehicles event_frame_node'
+    description: Bins Prophesee events into 30 Hz frames (/event_camera/image) for the VCS; idle until viewed.
+
   - id: vcs
     name: Vehicle Control Station (Django)
     tier: 4
@@ -209,4 +216,4 @@ services:
     tier: 5
     target: none
     exec: 'exec ros2 launch metavision_driver driver_node.launch.py'
-    description: Prophesee event camera driver.
+    description: Prophesee event camera driver; the VCS Event Camera card shows it once this is running.

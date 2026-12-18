@@ -9,6 +9,9 @@ A real-time web-based monitoring and control interface for the Earth Rover platf
 ### 📹 Real-Time Camera Feeds
 - **Stereo Camera System**: Live streaming from left and right stereo cameras
 - **Fisheye Camera**: Wide-angle view for enhanced situational awareness
+- **Event Camera**: Prophesee events binned into 30 Hz frames (white = brighter, blue = darker) with the
+  event rate. `er-event-frames` publishes `/event_camera/image` and `/event_camera/event_rate`; start the
+  camera itself with `systemctl --user start er-metavision`
 - Direct video stream integration via web-mjpeg-server
 
 ### 📊 Sensor Data Visualization
